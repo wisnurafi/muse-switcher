@@ -25,7 +25,7 @@ use crate::models::{
 use crate::muse_scripts;
 use crate::team_engine::{
   apply_team_actions, apply_team_reactions, build_team_prompt, default_team_profiles,
-  member_display_name, parse_team_reply, TEAM_COLORS,
+  member_display_name, parse_team_reply, TeamTurnBudget, TEAM_COLORS,
 };
 use crate::updater::{download_and_launch_windows_installer, fetch_latest_github_release};
 use serde_json::{json, Value};
@@ -4340,11 +4340,22 @@ impl AppManager {
     attachments: Vec<TeamAttachment>,
   ) {
     let mut queue: VecDeque<(EligibleMember, String, i32)> = initial_jobs.into();
-    let mut turns = 0usize;
-    let mut turns_by_member: HashMap<String, usize> = HashMap::new();
+    // Budget per user-triggered chain (a new user message spawns a
+    // fresh queue, resetting it). Progress refills it; repeats and a
+    // hard ceiling stop loops. See TeamTurnBudget.
+    let member_count = {
+      let st = self.inner.lock().await;
+      st.store
+        .group_chats
+        .iter()
+        .find(|g| g.id == team_id)
+        .map(|g| g.members.len())
+        .unwrap_or(queue.len())
+    };
+    let mut budget = TeamTurnBudget::new(member_count);
 
     while let Some((member, message_id, hop_depth)) = queue.pop_front() {
-      if turns >= 8 {
+      if let Err(reason) = budget.take(&member.key.key_id()) {
         self
           .update_msg(
             app,
@@ -4352,29 +4363,12 @@ impl AppManager {
             &message_id,
             Some("error"),
             None,
-            Some(Some("Team turn limit reached for this message".into())),
+            Some(Some(reason)),
             true,
           )
           .await;
         continue;
       }
-      let member_turns = turns_by_member.entry(member.key.key_id()).or_insert(0);
-      if *member_turns >= 3 {
-        self
-          .update_msg(
-            app,
-            team_id,
-            &message_id,
-            Some("error"),
-            None,
-            Some(Some("This teammate already took three turns for this message".into())),
-            true,
-          )
-          .await;
-        continue;
-      }
-      *member_turns += 1;
-      turns += 1;
 
       let prompt = {
         let st = self.inner.lock().await;
@@ -4425,6 +4419,9 @@ impl AppManager {
       } else {
         parsed.visible.clone()
       };
+      // A verbatim repeat is a loop, not progress: keep the reply in
+      // the room but do not queue its mentions again.
+      let fresh_reply = budget.record_reply(&actual_member.key.key_id(), &visible);
       let mentioned = {
         let mut st = self.inner.lock().await;
         let Some(team_idx) = st
@@ -4492,7 +4489,7 @@ impl AppManager {
       };
       self.persist_and_emit(app).await;
 
-      if hop_depth >= 8 {
+      if !fresh_reply {
         continue;
       }
       for next_member in mentioned {
@@ -5120,8 +5117,17 @@ impl AppManager {
     let poll_js = muse_scripts::build_group_poll_js(&adapter, &job_id, &member.alias);
     let mut last_real = String::new();
     let mut last_disp = String::new();
-    for _ in 0..400 {
+    let mut stall_wakes = 0usize;
+    for poll_round in 0..400 {
       tokio::time::sleep(Duration::from_millis(450)).await;
+      // A hidden account view can leave Muse's own send pending
+      // ("Still Sending") until the workspace is opened by hand.
+      // Re-wake the page periodically so the flush happens without
+      // the user opening the account.
+      if poll_round > 0 && poll_round % 20 == 0 {
+        let _ = wv.eval(muse_scripts::WAKE_GROUP_WEBVIEW_JS);
+        let _ = wv.eval("window.__museSetBgSuspended && window.__museSetBgSuspended(false);");
+      }
       let Some(p) = Self::eval_json(&wv, &poll_js).await else { continue };
       let state = p.get("state").and_then(|s| s.as_str()).unwrap_or("streaming");
       let transient = p.get("transient").and_then(|b| b.as_bool()).unwrap_or(false);
@@ -5138,13 +5144,43 @@ impl AppManager {
           // instead of storing placeholder text as message content.
           last_disp = txt.clone();
         }
+      } else if state == "stalled_retry" {
+        // Muse still holds the send as pending. Wake the page the
+        // way opening the workspace would, then keep polling the
+        // same job instead of failing the turn.
+        stall_wakes += 1;
+        if stall_wakes > 6 {
+          self
+            .update_msg(
+              app,
+              group_id,
+              msg_id,
+              Some("error"),
+              Some(last_real),
+              Some(Some(
+                "The account page kept the message pending (Still Sending). Open that account once, then retry.".into(),
+              )),
+              true,
+            )
+            .await;
+          return None;
+        }
+        let _ = wv.eval(muse_scripts::WAKE_GROUP_WEBVIEW_JS);
+        let _ = wv.eval(muse_scripts::FOREGROUND_RESUME_REFLOW_JS);
+        tokio::time::sleep(Duration::from_millis(1200)).await;
+        continue;
       } else if state == "done" {
         let final_txt = if !txt.is_empty() { txt } else { last_real };
         self.update_msg(app, group_id, msg_id, Some("done"), Some(final_txt.clone()), Some(None), true).await;
         return Some(final_txt);
       } else {
         let final_st = if state == "needs_auth" { "needs_auth" } else { "error" };
-        let err = p.get("error").and_then(|s| s.as_str()).unwrap_or("回复异常").to_string();
+        let err = p
+          .get("error")
+          .and_then(|s| s.as_str())
+          .filter(|e| !e.trim().is_empty())
+          .unwrap_or("回复异常")
+          .to_string();
         self.update_msg(app, group_id, msg_id, Some(final_st), Some(last_real), Some(Some(err)), true).await;
         return None;
       }

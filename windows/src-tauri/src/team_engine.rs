@@ -575,6 +575,82 @@ pub fn parse_team_mentions(text: &str, eligible: &[EligibleMember]) -> ParsedMen
   }
 }
 
+/// Turn budget for one user-triggered chain. A flat cap (the old
+/// 8 turns total, 3 per member) cut legitimate coordination: a
+/// five-member confirmation chain plus the orchestrator closing it
+/// already spent most of it. Instead the chain starts with a budget
+/// sized to the team, every completed non-repeating turn refills a
+/// little, and a hard ceiling plus repeat detection stop real loops.
+/// A new user message starts a fresh queue, so it resets the budget.
+pub struct TeamTurnBudget {
+  remaining: usize,
+  spent: usize,
+  per_member: std::collections::HashMap<String, usize>,
+  last_reply_by_member: std::collections::HashMap<String, String>,
+}
+
+pub const TEAM_TURN_HARD_CAP: usize = 64;
+pub const TEAM_TURN_PER_MEMBER_CAP: usize = 16;
+
+impl TeamTurnBudget {
+  pub fn new(member_count: usize) -> Self {
+    Self {
+      remaining: (member_count.max(1) * 6).clamp(18, 36),
+      spent: 0,
+      per_member: std::collections::HashMap::new(),
+      last_reply_by_member: std::collections::HashMap::new(),
+    }
+  }
+
+  /// Reserve one turn. Err carries the user-visible reason.
+  pub fn take(&mut self, member_key: &str) -> Result<(), String> {
+    if self.spent >= TEAM_TURN_HARD_CAP || self.remaining == 0 {
+      return Err(format!(
+        "Team turn limit reached for this message ({} turns used). Send a new message to continue the chain.",
+        self.spent
+      ));
+    }
+    let used = self.per_member.entry(member_key.to_string()).or_insert(0);
+    if *used >= TEAM_TURN_PER_MEMBER_CAP {
+      return Err(format!(
+        "This teammate already took {TEAM_TURN_PER_MEMBER_CAP} turns for this message. Send a new message to continue."
+      ));
+    }
+    *used += 1;
+    self.remaining -= 1;
+    self.spent += 1;
+    Ok(())
+  }
+
+  /// Record a finished reply. Returns false when the member repeated
+  /// its previous reply verbatim (a loop): its mentions must not be
+  /// queued again. Fresh content refills the budget a little, so a
+  /// chain that keeps making progress is not cut mid-coordination.
+  pub fn record_reply(&mut self, member_key: &str, visible: &str) -> bool {
+    let normalized = visible
+      .split_whitespace()
+      .collect::<Vec<_>>()
+      .join(" ")
+      .to_lowercase();
+    let repeated = !normalized.is_empty()
+      && self
+        .last_reply_by_member
+        .get(member_key)
+        .map(|prev| prev == &normalized)
+        .unwrap_or(false);
+    if repeated {
+      return false;
+    }
+    self
+      .last_reply_by_member
+      .insert(member_key.to_string(), normalized);
+    if self.spent + self.remaining < TEAM_TURN_HARD_CAP {
+      self.remaining += 1;
+    }
+    true
+  }
+}
+
 #[cfg(test)]
 mod tests {
   use super::*;
@@ -691,5 +767,44 @@ mod tests {
     let parsed = parse_team_mentions(real, &eligible);
     assert_eq!(parsed.keys, vec![member("b")]);
     assert!(!parsed.mention_all);
+  }
+  #[test]
+  fn turn_budget_allows_long_legit_chain() {
+    // Five members confirming in sequence, orchestrator closing,
+    // follow-ups: far past the old flat cap of 8.
+    let mut budget = TeamTurnBudget::new(6);
+    let members = ["a", "b", "c", "d", "e", "f"];
+    for round in 0..4 {
+      for m in members {
+        budget.take(m).expect("legit chain turn");
+        assert!(budget.record_reply(m, &format!("laporan {m} ronde {round}")));
+      }
+    }
+  }
+
+  #[test]
+  fn turn_budget_stops_repeats_and_hard_cap() {
+    let mut budget = TeamTurnBudget::new(2);
+    budget.take("a").unwrap();
+    assert!(budget.record_reply("a", "Siap, standby."));
+    budget.take("a").unwrap();
+    assert!(!budget.record_reply("a", "Siap,   standby."));
+    let mut budget = TeamTurnBudget::new(6);
+    let mut taken = 0;
+    loop {
+      let m = format!("m{}", taken % 6);
+      match budget.take(&m) {
+        Ok(()) => {
+          taken += 1;
+          budget.record_reply(&m, &format!("isi baru {taken}"));
+        }
+        Err(reason) => {
+          assert!(reason.contains("turn limit") || reason.contains("turns for this message"));
+          break;
+        }
+      }
+      assert!(taken <= TEAM_TURN_HARD_CAP);
+    }
+    assert_eq!(taken, TEAM_TURN_HARD_CAP);
   }
 }

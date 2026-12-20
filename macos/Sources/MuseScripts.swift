@@ -2077,7 +2077,7 @@ enum MuseScripts {
           if (!t) return false;
           if (memberAlias && t.toLowerCase() === memberAlias.toLowerCase()) return true;
           if (extraWords.some((w) => t === w || t === ('Muse\\n' + w))) return true;
-          return /^(?:(?:Muse)[ \\t\\r\\n]+(?:正在[\\u4e00-\\u9fa5]{1,10}|[\\u4e00-\\u9fa5]{1,8}中|已连接|已阅读|消息|Thinking|Warming\\s*up|Sending|Working|Searching|Researching|Replying|Retrieving|Loading|Idle|Connected)[….\\s]*|(?:Muse)[ \\t\\r\\n]*|(?:正在预热|预热中|空闲中|已连接|连接中|正在连接|仍在发送中|发送中|努力工作中|工作中|努力思考中|正在思考|思考中|正在搜索|正在搜索网页|正在联网搜索|搜索中|正在检索|检索中|正在回复|回复中|正在分析|分析中|正在查询|查询中|正在处理|处理中|正在生成|生成中|正在准备|准备中|加载中|待命中|已阅读|消息|检查下载|Thinking|Warming\\s*up|Sending|Working|Searching|Researching|Replying|Retrieving|Loading|Idle|Connected)[….\\s]*)+$/i.test(t);
+          return /^(?:(?:Muse)[ \\t\\r\\n]+(?:正在[\\u4e00-\\u9fa5]{1,10}|[\\u4e00-\\u9fa5]{1,8}中|已连接|已阅读|消息|Thinking|Warming\\s*up|Still\\s+sending|Sending|Working|Searching|Researching|Replying|Retrieving|Loading|Idle|Connected)[….\\s]*|(?:Muse)[ \\t\\r\\n]*|(?:正在预热|预热中|空闲中|已连接|连接中|正在连接|仍在发送中|发送中|努力工作中|工作中|努力思考中|正在思考|思考中|正在搜索|正在搜索网页|正在联网搜索|搜索中|正在检索|检索中|正在回复|回复中|正在分析|分析中|正在查询|查询中|正在处理|处理中|正在生成|生成中|正在准备|准备中|加载中|待命中|已阅读|消息|检查下载|Thinking|Warming\\s*up|Still\\s+sending|Sending|Working|Searching|Researching|Replying|Retrieving|Loading|Idle|Connected)[….\\s]*)+$/i.test(t);
         };
         const isTransientProgressOnly = (txt) => {
           const s = (txt || '').trim();
@@ -2092,7 +2092,7 @@ enum MuseScripts {
             || /^[\\u4e00-\\u9fa5A-Za-z0-9 _\\-]{1,18}中$/.test(l)
             || /^(?:正在|努力|开始)?(?:搜索|联网搜索|检索|查询|思考|深度思考|分析|阅读|读取|读入|解析|打开|下载|提取|整合|合并|修订|完善|优化|确认|等待|接收|获取|拉取|同步|写入|保存|浏览|整理|生成|处理|准备|加载|连接|预热|调用|执行|工作|研究|检查|审阅|评审|核对|评估|起草|撰写|编写|规划|制定|综合|汇总|梳理|对比|查看|构思|草拟|校验|复核|总结)[^\\n。！？!?]{0,30}$/.test(l)
             || /^(?:已(?:搜索|阅读|读取|检索|解析|接收|获取|加载|打开|提取|合并|整合|浏览|思考|检查|审阅|核对)[^\\n。！？!?]{0,24})$/.test(l)
-            || /^(?:Searching|Researching|Thinking|Analyzing|Reading|Browsing|Generating|Loading|Fetching|Parsing|Opening|Merging|Synthesizing|Processing|Preparing|Running|Calling|Executing|Working|Warming\\s*up|Sending|Retrieving|Checking|Reviewing|Drafting|Writing|Planning|Summarizing|Verifying|Evaluating)\\b[^\\n.!?]{0,70}$/i.test(l)
+            || /^(?:Searching|Researching|Thinking|Analyzing|Reading|Browsing|Generating|Loading|Fetching|Parsing|Opening|Merging|Synthesizing|Processing|Preparing|Running|Calling|Executing|Working|Warming\\s*up|Still\\s+sending|Sending|Retrieving|Checking|Reviewing|Drafting|Writing|Planning|Summarizing|Verifying|Evaluating)\\b[^\\n.!?]{0,70}$/i.test(l)
           );
         };
         const escRe = (v) => v.replace(/[.*+?^${}()|[\\]\\\\]/g, '\\\\$&');
@@ -2104,7 +2104,7 @@ enum MuseScripts {
           if (isTransientStatusText(s)) { if (!isIdleOnlyStatus(s) && !extraIdleRe.test(s)) statusBusy = true; return ''; }
           const leadStatusRe = /^(?:(?:Muse)\\s*\\r?\\n+|(?:正在预热|预热中|空闲中|仍在发送中|发送中|正在搜索网页|正在联网搜索|正在搜索|搜索中|正在思考|思考中|读取中|解析中|处理中|生成中|正在[^\\r\\n。！？!?]{1,28}[。….]?|已(?:搜索|阅读|读取|检索|解析)[^\\r\\n]{0,20}[。….]?|Thinking[.\\s]*|Searching[.\\s]*|Reading[.\\s]*|Thought for \\d+s?)\\s*\\r?\\n+)+/i;
           s = s.replace(leadStatusRe, '').trim();
-          const tailRe = /(?:(?:Muse)[ \\t\\r\\n]+(?:正在[\\u4e00-\\u9fa5]{1,10}|[\\u4e00-\\u9fa5]{1,8}中|已连接|已阅读|消息|Thinking|Warming\\s*up|Sending|Working|Searching|Researching|Replying|Retrieving|Loading|Idle|Connected)(?:[ \\t\\r\\n]+消息)?)+$|(?:\\r?\\n|\\s|^)(?:Muse|已连接|连接中|正在连接|正在预热|预热中|空闲中|仍在发送中|发送中|努力工作中|工作中|努力思考中|正在思考|思考中|正在搜索|正在搜索网页|搜索中|正在检索|检索中|正在回复|回复中|正在分析|分析中|正在查询|查询中|正在处理|处理中|正在生成|生成中|正在准备|准备中|加载中|待命中|消息|检查下载|停止|发送|Sending|已阅读|附加文件|开始听写|添加附件|发送消息|留下心情|共享页面|更多选项|\\d{1,2}:\\d{2})$/i;
+          const tailRe = /(?:(?:Muse)[ \\t\\r\\n]+(?:正在[\\u4e00-\\u9fa5]{1,10}|[\\u4e00-\\u9fa5]{1,8}中|已连接|已阅读|消息|Thinking|Warming\\s*up|Still\\s+sending|Sending|Working|Searching|Researching|Replying|Retrieving|Loading|Idle|Connected)(?:[ \\t\\r\\n]+消息)?)+$|(?:\\r?\\n|\\s|^)(?:Muse|已连接|连接中|正在连接|正在预热|预热中|空闲中|仍在发送中|发送中|努力工作中|工作中|努力思考中|正在思考|思考中|正在搜索|正在搜索网页|搜索中|正在检索|检索中|正在回复|回复中|正在分析|分析中|正在查询|查询中|正在处理|处理中|正在生成|生成中|正在准备|准备中|加载中|待命中|消息|检查下载|停止|发送|Still\\s+sending|Sending|已阅读|附加文件|开始听写|添加附件|发送消息|留下心情|共享页面|更多选项|\\d{1,2}:\\d{2})$/i;
           for (let k = 0; k < 10; k++) {
             let next = s.replace(tailRe, '').trim();
             if (memberAlias) {
@@ -2638,7 +2638,7 @@ enum MuseScripts {
           return JSON.stringify({ state: 'error', text: '', error: msg });
         }
 
-        const stuckStillSending = Boolean(progressText && progressText.includes('仍在发送中') && elapsedMs >= 15000);
+        const stuckStillSending = Boolean(progressText && (progressText.includes('仍在发送中') || /still\\s+sending/i.test(progressText)) && elapsedMs >= 15000);
         if (stuckStillSending) {
           cleanupJob();
           return JSON.stringify({ state: 'stalled_retry', text: '', error: '' });

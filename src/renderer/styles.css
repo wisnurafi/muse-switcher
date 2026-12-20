@@ -2788,7 +2788,8 @@ code {
 .team-empty-icon{width:54px;height:54px;border-radius:16px;background:var(--primary-soft);color:var(--primary);display:flex;align-items:center;justify-content:center}
 .team-side-card .acc-ops{min-height:28px}
 .team-stage{overflow:hidden}
-.team-wrap{height:100%;display:flex;flex-direction:column;min-height:0}
+.team-wrap{height:100%;display:flex;flex-direction:column;min-height:0;position:relative}
+.team-feed-new{position:absolute;left:50%;transform:translateX(-50%);bottom:118px;z-index:5;border:1px solid var(--border);background:var(--primary);color:#fff;border-radius:999px;padding:6px 14px;font-size:12.5px;font-weight:650;cursor:pointer;box-shadow:0 6px 18px rgba(0,0,0,.22)}
 .team-subbar{flex:0 0 auto;gap:8px}
 .team-member-stack{display:flex;align-items:center;margin-left:2px}
 .team-member-stack .team-avatar{margin-left:-7px;border:2px solid var(--bg-panel)}

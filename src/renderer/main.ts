@@ -263,6 +263,9 @@ let teamMentionIndex = 0;
 let teamOpenMenuId: string | null = null;
 let teamReactionPickerId: string | null = null;
 let teamSending = false;
+let teamFeedUnread = 0;
+let teamFeedSeenCount = -1;
+let teamFeedTeamId: string | null = null;
 let syncPassphrase = "";
 
 const AVATAR_GRADIENTS = [
@@ -1980,6 +1983,7 @@ function renderTeamStage(): string {
           <button class="btn sm" data-edit-team="${esc(team.id)}">${ICO.edit} Manage team</button>
         </div>
         <div class="team-feed" id="team-feed">${messages}</div>
+        ${teamFeedUnread > 0 ? `<button class="team-feed-new" id="btn-team-feed-new">${teamFeedUnread} new message${teamFeedUnread === 1 ? "" : "s"} ↓</button>` : ""}
         <div class="team-composer-shell" id="team-composer-shell">
           ${
             reply
@@ -4043,7 +4047,29 @@ function render(): void {
     return !el || el.scrollHeight - el.scrollTop - el.clientHeight < 120;
   };
   const stickChatFeed = feedNearBottom("chat-feed");
-  const stickTeamFeed = feedNearBottom("team-feed");
+  let stickTeamFeed = feedNearBottom("team-feed");
+  const prevTeamFeedScroll = document.getElementById("team-feed")?.scrollTop ?? 0;
+  // Reading history must survive a reply landing: keep the exact
+  // scroll position and count what arrived below instead of letting
+  // the rebuilt feed reset to the top.
+  if (snapshot.activeSection === "team") {
+    const activeTeam = getActiveTeam();
+    const count = activeTeam?.messages.length ?? 0;
+    if (!activeTeam || teamFeedTeamId !== activeTeam.id) {
+      stickTeamFeed = true;
+      teamFeedTeamId = activeTeam?.id ?? null;
+      teamFeedSeenCount = count;
+      teamFeedUnread = 0;
+    } else if (stickTeamFeed) {
+      teamFeedSeenCount = count;
+      teamFeedUnread = 0;
+    } else if (count > teamFeedSeenCount) {
+      teamFeedUnread += count - teamFeedSeenCount;
+      teamFeedSeenCount = count;
+    } else {
+      teamFeedSeenCount = count;
+    }
+  }
 
   let stageHtml = "";
   if (miniMode) stageHtml = `<main class="stage"></main>`;
@@ -4106,7 +4132,22 @@ function render(): void {
   const feed = document.getElementById("chat-feed");
   if (feed && stickChatFeed) feed.scrollTop = feed.scrollHeight;
   const teamFeed = document.getElementById("team-feed");
-  if (teamFeed && stickTeamFeed) teamFeed.scrollTop = teamFeed.scrollHeight;
+  if (teamFeed) {
+    if (stickTeamFeed) teamFeed.scrollTop = teamFeed.scrollHeight;
+    else if (prevTeamFeedScroll > 0) teamFeed.scrollTop = prevTeamFeedScroll;
+    teamFeed.addEventListener("scroll", () => {
+      if (teamFeed.scrollHeight - teamFeed.scrollTop - teamFeed.clientHeight < 120 && teamFeedUnread > 0) {
+        teamFeedUnread = 0;
+        document.getElementById("btn-team-feed-new")?.remove();
+      }
+    });
+  }
+  document.getElementById("btn-team-feed-new")?.addEventListener("click", () => {
+    teamFeedUnread = 0;
+    const feedEl = document.getElementById("team-feed");
+    if (feedEl) feedEl.scrollTop = feedEl.scrollHeight;
+    document.getElementById("btn-team-feed-new")?.remove();
+  });
   if (focusState) {
     const el = document.getElementById(focusState.id) as HTMLInputElement | HTMLTextAreaElement | HTMLSelectElement | null;
     if (el && ["INPUT", "TEXTAREA", "SELECT"].includes(el.tagName)) {
@@ -4421,7 +4462,23 @@ function bindEvents(): void {
     teamMentionIndex = 0;
   };
   teamInput?.addEventListener("input", () => {
+    // Typing must not rebuild the whole room: a full render re-parses
+    // every bubble's markdown and rebinds every handler, which is the
+    // composer lag. The draft lives in teamDraftInput, so only the
+    // mention menu can need a repaint, and only when its visible
+    // contents actually change.
+    const menuSignature = () => {
+      const team = getActiveTeam();
+      if (!team || teamMentionQuery === null) return "";
+      return team.members
+        .map((key) => teamProfile(team, key).displayName)
+        .filter((name) => name.toLowerCase().includes(teamMentionQuery!.toLowerCase()))
+        .slice(0, 8)
+        .join("|");
+    };
+    const before = menuSignature();
     updateTeamMentionState();
+    if (menuSignature() === before) return;
     const start = teamInput.selectionStart;
     render();
     const next = document.getElementById("team-input") as HTMLTextAreaElement | null;

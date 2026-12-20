@@ -61,7 +61,26 @@ function splitTableRow(line: string): string[] {
     .map((cell) => cell.trim());
 }
 
+// Snapshot renders rebuild the room HTML often (streaming replies,
+// quota ticks); parsing every bubble's markdown each time is wasted
+// work for messages that did not change. Bounded FIFO cache.
+const markdownCache = new Map<string, string>();
+const MARKDOWN_CACHE_MAX = 300;
+
 export function renderMarkdown(raw: string, mentionNames: string[] = []): string {
+  const key = `${mentionNames.join("\u0001")}\u0002${raw}`;
+  const hit = markdownCache.get(key);
+  if (hit !== undefined) return hit;
+  const html = renderMarkdownUncached(raw, mentionNames);
+  if (markdownCache.size >= MARKDOWN_CACHE_MAX) {
+    const oldest = markdownCache.keys().next().value;
+    if (oldest !== undefined) markdownCache.delete(oldest);
+  }
+  markdownCache.set(key, html);
+  return html;
+}
+
+function renderMarkdownUncached(raw: string, mentionNames: string[] = []): string {
   const lines = String(raw || "").replace(/\r\n?/g, "\n").split("\n");
   const out: string[] = [];
   let paragraph: string[] = [];

@@ -253,28 +253,35 @@ class GroupEngine(
         initialJobs: List<JobSpec>, attachments: List<TeamAttachment>
     ) {
         val queue = ArrayDeque(initialJobs.map { it to 0 })
+        // Budget per user-triggered chain; progress refills it,
+        // repeats and a hard ceiling stop loops (mirrors the Tauri
+        // TeamTurnBudget). A new user message resets it.
+        val memberCount = store.group(groupId)?.members?.size ?: queue.size
+        var budgetRemaining = (maxOf(1, memberCount) * 6).coerceIn(18, 36)
         var turns = 0
         val turnsByMember = mutableMapOf<String, Int>()
+        val lastReplyByMember = mutableMapOf<String, String>()
         while (queue.isNotEmpty()) {
             if (!alive(id)) return
             val (job, hopDepth) = queue.removeFirst()
-            if (turns >= 8) {
+            if (turns >= 64 || budgetRemaining == 0) {
                 updateMessage(id, groupId, job.messageId, true) {
                     it.status = GroupChatStatus.FAILED
-                    it.error = L("Team turn limit reached for this message", "Batas giliran tim tercapai untuk pesan ini", "此消息已达团队轮次上限")
+                    it.error = L("Team turn limit reached for this message ($turns turns used). Send a new message to continue the chain.", "Batas giliran tim tercapai untuk pesan ini ($turns giliran terpakai). Kirim pesan baru untuk melanjutkan rantai.", "此消息已达团队轮次上限（已用 $turns 轮）。发送新消息以继续。")
                 }
                 continue
             }
             val memberTurns = (turnsByMember[job.accountId] ?: 0) + 1
-            if (memberTurns > 3) {
+            if (memberTurns > 16) {
                 updateMessage(id, groupId, job.messageId, true) {
                     it.status = GroupChatStatus.FAILED
-                    it.error = L("This teammate already took three turns for this message", "Rekan tim ini sudah mengambil tiga giliran untuk pesan ini", "这位队友已为此消息轮了三次")
+                    it.error = L("This teammate already took 16 turns for this message. Send a new message to continue.", "Rekan tim ini sudah mengambil 16 giliran untuk pesan ini. Kirim pesan baru untuk melanjutkan.", "这位队友已为此消息轮了 16 次。发送新消息以继续。")
                 }
                 continue
             }
             turnsByMember[job.accountId] = memberTurns
             turns++
+            budgetRemaining--
 
             val group = store.group(groupId) ?: return
             val eligible = eligibleMembers(group)
@@ -300,6 +307,14 @@ class GroupEngine(
 
             val parsed = TeamLogic.parseTeamReply(success.reply)
             val visible = parsed.visible.ifEmpty { "Done." }
+            val normalizedReply = visible.split(Regex("\\s+")).filter { it.isNotEmpty() }
+                .joinToString(" ").lowercase()
+            val freshReply = normalizedReply.isEmpty() ||
+                lastReplyByMember[job.accountId] != normalizedReply
+            if (freshReply) {
+                lastReplyByMember[job.accountId] = normalizedReply
+                if (turns + budgetRemaining < 64) budgetRemaining++
+            }
             val mentionedIds = mutableListOf<String>()
             store.group(groupId)?.let { team ->
                 val now = System.currentTimeMillis()
@@ -326,7 +341,7 @@ class GroupEngine(
                 store.saveGroups()
                 onUpdate()
             }
-            if (hopDepth >= 8) continue
+            if (!freshReply) continue
             for (nextId in mentionedIds) {
                 if (!alive(id)) return
                 val nextMember = eligible.firstOrNull { it.account.id == nextId }
