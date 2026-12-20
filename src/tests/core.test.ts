@@ -336,3 +336,12 @@ it("team markdown renders extracted reply formatting", () => {
   assert.match(html, /<blockquote>Kutipan penting<\/blockquote>/);
   assert.match(html, /data-open-url="https:\/\/example\.com\/docs"/);
 });
+
+it("team markdown cache stays correct across mention sets", () => {
+  const raw = "@Roxxane halo **tim**";
+  const withMention = renderMarkdown(raw, ["Roxxane"]);
+  const withoutMention = renderMarkdown(raw, []);
+  assert.match(withMention, /md-mention/);
+  assert.doesNotMatch(withoutMention, /md-mention/);
+  assert.equal(renderMarkdown(raw, ["Roxxane"]), withMention);
+});

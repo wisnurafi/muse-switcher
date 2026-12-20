@@ -407,7 +407,7 @@ final class GroupChatEngine: ObservableObject {
 
     /// One room message: @all wakes everyone, @mentions wake those
     /// members, otherwise the orchestrator replies and can delegate by
-    /// mentioning teammates (queue, max 8 turns, 3 per member).
+    /// mentioning teammates (queue, turn budget with progress refill).
     @discardableResult
     func sendTeam(
         groupID: UUID, text: String, replyToID: UUID?,
@@ -521,28 +521,35 @@ final class GroupChatEngine: ObservableObject {
         initialJobs: [Job], attachments: [TeamAttachment]
     ) async {
         var queue: [(job: Job, hopDepth: Int)] = initialJobs.map { ($0, 0) }
+        // Budget per user-triggered chain; progress refills it,
+        // repeats and a hard ceiling stop loops (mirrors the Tauri
+        // TeamTurnBudget). A new user message resets it.
+        let memberCount = context.groups.group(id: context.groupID)?.members.count ?? queue.count
+        var budgetRemaining = min(36, max(18, max(1, memberCount) * 6))
         var turns = 0
         var turnsByMember: [UUID: Int] = [:]
+        var lastReplyByMember: [UUID: String] = [:]
         while !queue.isEmpty {
             guard isCurrent(context) else { return }
             let (job, hopDepth) = queue.removeFirst()
-            if turns >= 8 {
+            if turns >= 64 || budgetRemaining == 0 {
                 updateMessage(job.messageID, context: context, persist: true) {
                     $0.status = .failed
-                    $0.error = "Team turn limit reached for this message"
+                    $0.error = "Team turn limit reached for this message (\(turns) turns used). Send a new message to continue the chain."
                 }
                 continue
             }
             let memberTurns = (turnsByMember[job.accountID] ?? 0) + 1
-            if memberTurns > 3 {
+            if memberTurns > 16 {
                 updateMessage(job.messageID, context: context, persist: true) {
                     $0.status = .failed
-                    $0.error = "This teammate already took three turns for this message"
+                    $0.error = "This teammate already took 16 turns for this message. Send a new message to continue."
                 }
                 continue
             }
             turnsByMember[job.accountID] = memberTurns
             turns += 1
+            budgetRemaining -= 1
 
             guard let group = context.groups.group(id: context.groupID) else { return }
             let eligible = eligibleMembers(of: group, accounts: context.accounts)
@@ -568,6 +575,12 @@ final class GroupChatEngine: ObservableObject {
 
             let parsed = TeamLogic.parseTeamReply(success.reply)
             let visible = parsed.visible.isEmpty ? "Done." : parsed.visible
+            let normalizedReply = visible.split(whereSeparator: { $0.isWhitespace }).joined(separator: " ").lowercased()
+            let freshReply = normalizedReply.isEmpty || lastReplyByMember[job.accountID] != normalizedReply
+            if freshReply {
+                lastReplyByMember[job.accountID] = normalizedReply
+                if turns + budgetRemaining < 64 { budgetRemaining += 1 }
+            }
             var mentionedIDs: [UUID] = []
             context.groups.mutateGroup(id: context.groupID, persist: true) { team in
                 if let i = team.messages.firstIndex(where: { $0.id == job.messageID }) {
@@ -590,7 +603,7 @@ final class GroupChatEngine: ObservableObject {
                     team.messages[i].mentions = next
                 }
             }
-            if hopDepth >= 8 { continue }
+            if !freshReply { continue }
             for nextID in mentionedIDs {
                 guard isCurrent(context),
                       let nextMember = eligible.first(where: { $0.account.id == nextID })

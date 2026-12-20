@@ -4173,28 +4173,35 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
     attachments: [TeamAttachment]
   ) async {
     var queue = initialJobs
+    // Budget per user-triggered chain; progress refills it, repeats
+    // and a hard ceiling stop loops (mirrors TeamTurnBudget in the
+    // Tauri engine). A new user message resets it.
+    let memberCount = store.groupChats.first(where: { $0.id == teamId })?.members.count ?? queue.count
+    var budgetRemaining = min(36, max(18, max(1, memberCount) * 6))
     var turns = 0
     var turnsByMember: [String: Int] = [:]
+    var lastReplyByMember: [String: String] = [:]
 
     while !queue.isEmpty {
       let (member, messageId, hopDepth) = queue.removeFirst()
-      if turns >= 8 {
+      if turns >= 64 || budgetRemaining == 0 {
         updateMsg(
           groupId: teamId, msgId: messageId, status: "error",
-          error: .some("Team turn limit reached for this message"), persist: true
+          error: .some("Team turn limit reached for this message (\(turns) turns used). Send a new message to continue the chain."), persist: true
         )
         continue
       }
       let memberTurns = turnsByMember[member.key.keyId, default: 0]
-      if memberTurns >= 3 {
+      if memberTurns >= 16 {
         updateMsg(
           groupId: teamId, msgId: messageId, status: "error",
-          error: .some("This teammate already took three turns for this message"), persist: true
+          error: .some("This teammate already took 16 turns for this message. Send a new message to continue."), persist: true
         )
         continue
       }
       turnsByMember[member.key.keyId] = memberTurns + 1
       turns += 1
+      budgetRemaining -= 1
 
       guard let team = store.groupChats.first(where: {
         $0.id == teamId && $0.workflowMode == "room"
@@ -4215,6 +4222,12 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
       let visible = parsed.visible.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         ? "Done."
         : parsed.visible
+      let normalizedReply = visible.split(whereSeparator: { $0.isWhitespace }).joined(separator: " ").lowercased()
+      let freshReply = normalizedReply.isEmpty || lastReplyByMember[actualMember.key.keyId] != normalizedReply
+      if freshReply {
+        lastReplyByMember[actualMember.key.keyId] = normalizedReply
+        if turns + budgetRemaining < 64 { budgetRemaining += 1 }
+      }
 
       guard let teamIdx = store.groupChats.firstIndex(where: {
         $0.id == teamId && $0.workflowMode == "room"
@@ -4253,7 +4266,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
       }
       persistAndEmit()
 
-      if hopDepth >= 8 { continue }
+      if !freshReply { continue }
       for nextMember in next {
         let nextMessageId = UUID().uuidString.lowercased()
         if let idx = store.groupChats.firstIndex(where: {
