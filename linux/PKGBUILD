@@ -1,6 +1,6 @@
 # Maintainer: Wisnu Rafi Hidayaturrahma
 pkgname=muse-switcher
-pkgver=2.0.1
+pkgver=2.1.0
 pkgrel=1
 pkgdesc="Multi-account client for Meta Muse"
 arch=('x86_64')
