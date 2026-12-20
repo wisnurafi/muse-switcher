@@ -88,7 +88,7 @@ pub async fn fetch_latest_github_release(current_version: &str) -> UpdateState {
     let wanted_ext = if cfg!(windows) {
       ".exe"
     } else if cfg!(target_os = "linux") {
-      ".appimage"
+      linux_asset_ext()
     } else {
       ".dmg"
     };
@@ -139,7 +139,18 @@ pub async fn download_and_launch_windows_installer<F>(
 where
   F: FnMut(f64, String),
 {
-  let ext = if cfg!(windows) { "exe" } else { "AppImage" };
+  let ext = if cfg!(windows) {
+    "exe"
+  } else if cfg!(target_os = "linux") {
+    match linux_asset_ext() {
+      ".pkg.tar.zst" => "pkg.tar.zst",
+      ".deb" => "deb",
+      ".rpm" => "rpm",
+      _ => "AppImage",
+    }
+  } else {
+    "dmg"
+  };
   let out_path = std::env::temp_dir().join(format!("Muse-Switcher-Update-{}.{ext}", now_ms()));
   let mut last_err = String::from("下载更新包失败");
   let mut downloaded_ok = false;
@@ -218,11 +229,13 @@ where
       last_err = e;
       continue;
     }
-    if downloaded >= 100_000 {
+    // A truncated download must never reach the installer: when the
+    // release asset size is known, require an exact match.
+    if downloaded >= 100_000 && (total <= 0 || downloaded == total) {
       downloaded_ok = true;
       break;
     }
-    last_err = format!("下载文件不完整（仅 {downloaded} 字节）");
+    last_err = format!("下载文件不完整（{downloaded}/{total} 字节）");
   }
 
   if !downloaded_ok {
@@ -230,13 +243,118 @@ where
     return Err(last_err);
   }
   on_progress(1.0, "正在启动安装程序…".into());
-  #[cfg(unix)]
+  install_downloaded(&out_path)?;
+  Ok(out_path)
+}
+
+/// Which release asset matches how this copy was installed. Spawning a
+/// downloaded AppImage next to a package install never updates the
+/// installed binary (and the single-instance guard makes the new copy
+/// exit immediately), so Linux must fetch its own package format.
+fn linux_asset_ext() -> &'static str {
+  if std::env::var_os("APPIMAGE").is_some() {
+    ".appimage"
+  } else if PathBuf::from("/etc/arch-release").exists() {
+    ".pkg.tar.zst"
+  } else if PathBuf::from("/etc/debian_version").exists() {
+    ".deb"
+  } else if PathBuf::from("/etc/fedora-release").exists()
+    || PathBuf::from("/etc/redhat-release").exists()
+  {
+    ".rpm"
+  } else {
+    ".appimage"
+  }
+}
+
+/// Relaunch `exe` only after this process has exited. Launching the new
+/// copy while the old one still runs trips the single-instance guard:
+/// the new process just focuses the old window and dies, then the old
+/// process exits for the "restart" and nothing is left running.
+#[cfg(unix)]
+fn relaunch_after_exit(exe: &PathBuf) -> Result<(), String> {
+  let pid = std::process::id();
+  Command::new("sh")
+    .arg("-c")
+    .arg("while kill -0 \"$1\" 2>/dev/null; do sleep 0.2; done; exec \"$2\"")
+    .arg("sh")
+    .arg(pid.to_string())
+    .arg(exe)
+    .stdin(std::process::Stdio::null())
+    .stdout(std::process::Stdio::null())
+    .stderr(std::process::Stdio::null())
+    .spawn()
+    .map_err(|e| format!("无法安排重启：{e}"))?;
+  Ok(())
+}
+
+fn install_downloaded(out_path: &PathBuf) -> Result<(), String> {
+  #[cfg(windows)]
+  {
+    Command::new(out_path)
+      .spawn()
+      .map_err(|e| format!("无法启动安装程序：{e}"))?;
+    Ok(())
+  }
+  #[cfg(target_os = "macos")]
+  {
+    Command::new("open")
+      .arg(out_path)
+      .spawn()
+      .map_err(|e| format!("无法打开安装包：{e}"))?;
+    Ok(())
+  }
+  #[cfg(target_os = "linux")]
   {
     use std::os::unix::fs::PermissionsExt;
-    let _ = std::fs::set_permissions(&out_path, std::fs::Permissions::from_mode(0o755));
+    let name = out_path
+      .file_name()
+      .map(|n| n.to_string_lossy().to_lowercase())
+      .unwrap_or_default();
+    if name.ends_with(".appimage") {
+      let _ = std::fs::set_permissions(out_path, std::fs::Permissions::from_mode(0o755));
+      // Running as an AppImage: replace that file, then relaunch it
+      // once this process is gone.
+      if let Some(appimage) = std::env::var_os("APPIMAGE") {
+        let target = PathBuf::from(&appimage);
+        let staged = target.with_extension("AppImage.update");
+        std::fs::copy(out_path, &staged).map_err(|e| format!("无法写入更新文件：{e}"))?;
+        let _ = std::fs::set_permissions(&staged, std::fs::Permissions::from_mode(0o755));
+        std::fs::rename(&staged, &target).map_err(|e| format!("无法替换当前版本：{e}"))?;
+        return relaunch_after_exit(&target);
+      }
+      return relaunch_after_exit(out_path);
+    }
+    // System package: install for real (one GUI password prompt via
+    // pkexec), wait for it, and only then arrange the relaunch. A
+    // failed install is an error the user sees, not a silent exit.
+    let (prog, args): (&str, Vec<&str>) = if name.ends_with(".pkg.tar.zst") {
+      ("pacman", vec!["-U", "--noconfirm"])
+    } else if name.ends_with(".deb") {
+      ("apt-get", vec!["install", "-y"])
+    } else if name.ends_with(".rpm") {
+      ("dnf", vec!["install", "-y"])
+    } else {
+      return Err("不支持的安装包格式，请前往 GitHub 手动下载".into());
+    };
+    let status = Command::new("pkexec")
+      .arg(prog)
+      .args(&args)
+      .arg(out_path)
+      .status()
+      .map_err(|e| format!("无法启动系统安装（pkexec）：{e}"))?;
+    if !status.success() {
+      return Err(format!(
+        "系统安装失败（{prog} 退出码 {:?}），当前版本未更改",
+        status.code()
+      ));
+    }
+    let exe = std::env::current_exe().map_err(|e| format!("无法定位当前程序：{e}"))?;
+    relaunch_after_exit(&exe)
   }
-  Command::new(&out_path)
-    .spawn()
-    .map_err(|e| format!("无法启动安装程序：{e}"))?;
-  Ok(out_path)
+  #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
+  {
+    let _ = out_path;
+    Err("此系统不支持自动更新，请前往 GitHub 手动下载".into())
+  }
 }
