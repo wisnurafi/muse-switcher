@@ -1,3 +1,4 @@
+mod batch1;
 mod crypto_backup;
 mod group_engine;
 mod manager;

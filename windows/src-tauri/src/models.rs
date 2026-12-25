@@ -1,7 +1,8 @@
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fs;
-use std::path::Path;
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 pub fn now_ms() -> i64 {
@@ -698,6 +699,75 @@ pub struct UpdateState {
   pub checked_at_ms: Option<i64>,
   pub progress: f64,
   pub message: Option<String>,
+  // Batch 1 contract (locked with renderer): asset availability is only
+  // true after digest/size/arch/URL validation; message_code is the
+  // stable i18n key, message stays a transition fallback. Params carry
+  // only safe values (version, percent, MB, format, arch, HTTP status):
+  // never paths, URLs, or full digests.
+  #[serde(default)]
+  pub asset_available: bool,
+  #[serde(default)]
+  pub asset_format: Option<String>,
+  #[serde(default)]
+  pub asset_arch: Option<String>,
+  #[serde(default)]
+  pub asset_reason: Option<String>,
+  #[serde(default)]
+  pub message_code: Option<String>,
+  #[serde(default)]
+  pub message_params: serde_json::Value,
+}
+
+/// Store persistence health for the renderer (Batch 1 contract).
+/// `message` is Bahasa Indonesia from the backend; `can_persist` is
+/// false in recovery/read-only mode and the backend refuses mutations
+/// that would persist while it is false.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StoreHealth {
+  pub status: String, // ok | recovered_from_backup | recovery_read_only | save_error
+  pub message: Option<String>,
+  pub can_persist: bool,
+}
+
+impl StoreHealth {
+  pub fn ok() -> Self {
+    Self { status: "ok".into(), message: None, can_persist: true }
+  }
+  pub fn recovered_from_backup() -> Self {
+    Self {
+      status: "recovered_from_backup".into(),
+      message: Some("Data utama tidak terbaca dan dipulihkan dari cadangan terakhir.".into()),
+      can_persist: true,
+    }
+  }
+  pub fn recovery_read_only() -> Self {
+    Self {
+      status: "recovery_read_only".into(),
+      message: Some("Data tidak dapat dibaca. Mode pemulihan hanya-baca aktif agar data lama tidak tertimpa.".into()),
+      can_persist: false,
+    }
+  }
+  pub fn save_error() -> Self {
+    Self {
+      status: "save_error".into(),
+      message: Some("Gagal menyimpan data. Perubahan terakhir belum tersimpan.".into()),
+      can_persist: true,
+    }
+  }
+}
+
+/// Last navigation blocked by the three-zone exact-host policy.
+/// The full URL stays in backend memory only; the renderer receives
+/// host/scheme and dispatches openBlockedNavigation { id }.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LastBlockedNavigation {
+  pub id: String,
+  pub host: String,
+  pub scheme: String,
+  pub can_open_external: bool,
+  pub at_ms: i64,
 }
 
 impl UpdateState {
@@ -717,6 +787,12 @@ impl UpdateState {
       checked_at_ms: None,
       progress: 0.0,
       message: None,
+      asset_available: false,
+      asset_format: None,
+      asset_arch: None,
+      asset_reason: None,
+      message_code: None,
+      message_params: serde_json::Value::Null,
     }
   }
 }
@@ -864,6 +940,8 @@ pub struct ManagerSnapshot {
   pub downloads: Vec<DownloadItemRecord>,
   pub relay_state: RelayState,
   pub auto_approve_log: Vec<AutoApproveLogEntry>,
+  pub store_health: StoreHealth,
+  pub last_blocked_navigation: Option<LastBlockedNavigation>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1242,6 +1320,264 @@ pub fn resolve_adapter_for_host(overrides: &[SiteAdapterConfig], host: &str) -> 
     .unwrap_or_else(|| builtin_site_adapters().remove(1))
 }
 
+// ---------------------------------------------------------------------------
+// Team attachment paths (Batch 1 revision, Milo items 1-2)
+//
+// `TeamAttachment.path` is a local-device path, never a portable one:
+// exports/imports/snapshots blank it, load keeps only a path that
+// re-validates as a regular file directly inside
+// `<user_data_dir>/team-attachments/<team-uuid>/`, and every read or
+// delete re-validates before touching the filesystem. A stored path
+// is therefore never trusted just because it came from the store, a
+// backup, or an imported payload.
+// ---------------------------------------------------------------------------
+
+/// Strict canonical UUID: hyphenated 8-4-4-4-12, lowercase hex only.
+/// Simple/braced/urn forms, uppercase, whitespace, and any path
+/// separator are rejected, so a team id can never traverse.
+pub fn is_canonical_uuid(id: &str) -> bool {
+  let bytes = id.as_bytes();
+  if bytes.len() != 36 {
+    return false;
+  }
+  bytes.iter().enumerate().all(|(i, &b)| match i {
+    8 | 13 | 18 | 23 => b == b'-',
+    _ => b.is_ascii_digit() || (b'a'..=b'f').contains(&b),
+  })
+}
+
+/// The team must exist as a workflow "room" before any attachment
+/// file is written for it. The id is validated as a strict UUID
+/// first, so a payload team id like `../../..` is rejected here and
+/// never reaches the filesystem.
+pub fn validate_team_room_for_attachments(
+  group_chats: &[GroupChatRecord],
+  team_id: &str,
+) -> Result<(), String> {
+  if !is_canonical_uuid(team_id) {
+    return Err("Team id is not a canonical UUID".into());
+  }
+  if group_chats
+    .iter()
+    .any(|g| g.id == team_id && g.workflow_mode == "room")
+  {
+    Ok(())
+  } else {
+    Err("Team not found".into())
+  }
+}
+
+/// Canonical form of an existing direct subdirectory of `parent`
+/// (already canonical), or `None` when it is missing, not a
+/// directory, a symlink, or resolves anywhere else. This mirrors
+/// `batch1::profile_dir_under`: a pre-planted symlink component is
+/// refused instead of followed.
+fn canonical_existing_subdir(parent: &Path, name: &str) -> Option<PathBuf> {
+  let target = parent.join(name);
+  let meta = fs::symlink_metadata(&target).ok()?;
+  if meta.file_type().is_symlink() || !meta.is_dir() {
+    return None;
+  }
+  let canonical = fs::canonicalize(&target).ok()?;
+  if canonical.parent() != Some(parent) {
+    return None;
+  }
+  if canonical.file_name() != Some(std::ffi::OsStr::new(name)) {
+    return None;
+  }
+  Some(canonical)
+}
+
+/// Like `canonical_existing_subdir`, but creates the directory
+/// (0700 on unix) when it does not exist yet. An existing symlink or
+/// non-directory at that name is an error, never followed/chmodded.
+fn ensure_private_subdir(parent: &Path, name: &str) -> Result<PathBuf, String> {
+  if let Some(existing) = canonical_existing_subdir(parent, name) {
+    crate::batch1::ensure_private_dir(&existing)
+      .map_err(|e| format!("Attachment folder could not be secured: {e}"))?;
+    return Ok(existing);
+  }
+  let target = parent.join(name);
+  match fs::create_dir(&target) {
+    Ok(()) => {}
+    // Lost a creation race, or something already sits there: only a
+    // real direct subdirectory is acceptable either way.
+    Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+      return canonical_existing_subdir(parent, name)
+        .ok_or_else(|| "Attachment folder is not a safe directory".to_string());
+    }
+    Err(e) => return Err(format!("Attachment folder could not be created: {e}")),
+  }
+  crate::batch1::ensure_private_dir(&target)
+    .map_err(|e| format!("Attachment folder could not be secured: {e}"))?;
+  canonical_existing_subdir(parent, name)
+    .ok_or_else(|| "Attachment folder is not a safe directory".to_string())
+}
+
+/// `<user_data_dir>/team-attachments/<team-uuid>`, created 0700 at
+/// both levels, with every component checked against symlink escape.
+/// Returns the canonical directory. The user data dir itself must
+/// already exist (the app creates it at startup).
+pub fn ensure_team_attachment_dir(
+  user_data_dir: &Path,
+  team_id: &str,
+) -> Result<PathBuf, String> {
+  if !is_canonical_uuid(team_id) {
+    return Err("Team id is not a canonical UUID".into());
+  }
+  let base = fs::canonicalize(user_data_dir)
+    .map_err(|e| format!("Attachment folder could not be created: {e}"))?;
+  if !base.is_dir() {
+    return Err("Attachment folder could not be created".into());
+  }
+  let root = ensure_private_subdir(&base, "team-attachments")?;
+  ensure_private_subdir(&root, team_id)
+}
+
+/// Validate the team, then prepare its attachment directory. This is
+/// the only order callers may use: an unknown/non-room/traversal team
+/// id fails before any directory or file is created.
+pub fn prepare_team_attachment_dir(
+  user_data_dir: &Path,
+  group_chats: &[GroupChatRecord],
+  team_id: &str,
+) -> Result<PathBuf, String> {
+  validate_team_room_for_attachments(group_chats, team_id)?;
+  ensure_team_attachment_dir(user_data_dir, team_id)
+}
+
+/// Existing canonical attachment directory for a team, if present
+/// and safe. Never creates anything.
+fn canonical_team_attachment_dir(user_data_dir: &Path, team_id: &str) -> Option<PathBuf> {
+  if !is_canonical_uuid(team_id) {
+    return None;
+  }
+  let base = fs::canonicalize(user_data_dir).ok()?;
+  if !base.is_dir() {
+    return None;
+  }
+  let root = canonical_existing_subdir(&base, "team-attachments")?;
+  canonical_existing_subdir(&root, team_id)
+}
+
+/// Re-validate a stored/imported attachment path before reading or
+/// deleting it. Accepted only when it is an absolute, `..`/`.`-free
+/// path to a regular, non-symlink file sitting directly inside this
+/// team's canonical attachment directory, spelled with the
+/// `team-attachments/<team-uuid>/` parent components. Returns the
+/// canonical path to actually use; anything else is `None`.
+pub fn validated_team_attachment_path(
+  user_data_dir: &Path,
+  team_id: &str,
+  raw: &str,
+) -> Option<PathBuf> {
+  if raw.is_empty() || !is_canonical_uuid(team_id) {
+    return None;
+  }
+  let path = Path::new(raw);
+  if !path.is_absolute() {
+    return None;
+  }
+  if path.components().any(|c| {
+    matches!(
+      c,
+      std::path::Component::ParentDir | std::path::Component::CurDir
+    )
+  }) {
+    return None;
+  }
+  let file_name = path.file_name()?.to_str()?;
+  if file_name.is_empty() {
+    return None;
+  }
+  // Spelled parent must be exactly team-attachments/<team-uuid>:
+  // an alias/symlink parent pointing into the directory is refused.
+  let parent = path.parent()?;
+  if parent.file_name() != Some(std::ffi::OsStr::new(team_id)) {
+    return None;
+  }
+  if parent.parent()?.file_name() != Some(std::ffi::OsStr::new("team-attachments")) {
+    return None;
+  }
+  let meta = fs::symlink_metadata(path).ok()?;
+  if meta.file_type().is_symlink() || !meta.is_file() {
+    return None;
+  }
+  let dir = canonical_team_attachment_dir(user_data_dir, team_id)?;
+  let canonical = fs::canonicalize(path).ok()?;
+  if canonical.parent() != Some(dir.as_path()) {
+    return None;
+  }
+  if canonical
+    .file_name()
+    .map(|n| n.to_string_lossy().eq_ignore_ascii_case(file_name))
+    != Some(true)
+  {
+    return None;
+  }
+  Some(canonical)
+}
+
+/// Delete an attachment file only after re-validation. Returns
+/// false (and touches nothing) for any untrusted path.
+pub fn remove_validated_team_attachment(
+  user_data_dir: &Path,
+  team_id: &str,
+  raw: &str,
+) -> bool {
+  match validated_team_attachment_path(user_data_dir, team_id, raw) {
+    Some(path) => fs::remove_file(path).is_ok(),
+    None => false,
+  }
+}
+
+/// Blank every attachment path: backup export, backup import, and
+/// renderer snapshots must never carry a local filesystem path.
+pub fn blank_group_chat_attachment_paths(group_chats: &mut [GroupChatRecord]) {
+  for chat in group_chats.iter_mut() {
+    for msg in &mut chat.messages {
+      for att in &mut msg.attachments {
+        att.path = String::new();
+      }
+    }
+  }
+}
+
+/// Load-time sanitation: keep only attachment paths that re-validate
+/// against this device's attachment directory for that chat (stored
+/// in canonical form); blank everything else so a tampered or
+/// foreign store cannot aim a later read/delete at an arbitrary file.
+pub fn sanitize_group_chat_attachment_paths(
+  group_chats: &mut [GroupChatRecord],
+  user_data_dir: &Path,
+) {
+  for chat in group_chats.iter_mut() {
+    let team_id = chat.id.clone();
+    for msg in &mut chat.messages {
+      for att in &mut msg.attachments {
+        att.path = validated_team_attachment_path(user_data_dir, &team_id, &att.path)
+          .map(|p| p.to_string_lossy().to_string())
+          .unwrap_or_default();
+      }
+    }
+  }
+}
+
+/// Create a new private file (0600 on unix) with `create_new`, so a
+/// pre-planted file or symlink at the target is never followed or
+/// truncated.
+pub fn write_new_private_file(path: &Path, bytes: &[u8]) -> io::Result<()> {
+  let mut opts = fs::OpenOptions::new();
+  opts.write(true).create_new(true);
+  #[cfg(unix)]
+  {
+    use std::os::unix::fs::OpenOptionsExt;
+    opts.mode(0o600);
+  }
+  let mut file = opts.open(path)?;
+  file.write_all(bytes)
+}
+
 pub fn create_default_store() -> MuseStoreFile {
   let ts = now_ms();
   MuseStoreFile {
@@ -1259,17 +1595,10 @@ pub fn create_default_store() -> MuseStoreFile {
   }
 }
 
-pub fn load_store(path: &Path) -> MuseStoreFile {
-  let Ok(raw) = fs::read_to_string(path) else {
-    return create_default_store();
-  };
-  let Ok(mut parsed) = serde_json::from_str::<MuseStoreFile>(&raw) else {
-    // Never let an unreadable store be silently replaced by defaults:
-    // keep the original bytes aside so data can be recovered.
-    let backup = path.with_extension(format!("unreadable.{}", now_ms()));
-    let _ = fs::copy(path, backup);
-    return create_default_store();
-  };
+fn normalize_loaded_store(mut parsed: MuseStoreFile, user_data_dir: &Path) -> MuseStoreFile {
+  // Attachment paths are local to this device and untrusted on load:
+  // keep only ones that re-validate under team-attachments/<uuid>/.
+  sanitize_group_chat_attachment_paths(&mut parsed.group_chats, user_data_dir);
   parsed.plugins = ensure_builtin_plugins(parsed.plugins);
   if parsed.skills.is_empty() {
     parsed.skills = default_skills(now_ms());
@@ -1281,8 +1610,6 @@ pub fn load_store(path: &Path) -> MuseStoreFile {
   // switch enables nothing. Plugin config still applies to marked
   // accounts.
   parsed.settings.auto_approve = false;
-  // Normalise per-account modes (legacy ON -> Filtered) and keep the
-  // boolean mirror in sync.
   for acc in &mut parsed.accounts {
     let mode = acc.auto_approve_mode_effective().to_string();
     acc.set_auto_approve_mode(&mode);
@@ -1293,24 +1620,147 @@ pub fn load_store(path: &Path) -> MuseStoreFile {
   parsed
 }
 
-pub fn save_store_atomic(store: &MuseStoreFile, path: &Path) {
-  if let Some(dir) = path.parent() {
-    let _ = fs::create_dir_all(dir);
-  }
-  let Ok(json) = serde_json::to_string_pretty(store) else {
-    return;
-  };
-  // Keep the previous good store as a one-step rollback.
-  if path.exists() {
-    let _ = fs::copy(path, path.with_extension("bak"));
-  }
-  let tmp = path.with_extension(format!("tmp.{}", uuid::Uuid::new_v4()));
-  if fs::write(&tmp, json).is_ok() {
-    if fs::rename(&tmp, path).is_err() {
-      let _ = fs::copy(&tmp, path);
-      let _ = fs::remove_file(&tmp);
+fn parse_store_file(path: &Path) -> io::Result<MuseStoreFile> {
+  let raw = fs::read_to_string(path)?;
+  serde_json::from_str::<MuseStoreFile>(&raw)
+    .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))
+}
+
+pub fn store_backup_path(path: &Path) -> PathBuf {
+  path.with_extension("bak")
+}
+
+/// Load the store with explicit recovery semantics (Batch 1):
+/// - NotFound on the main file with no backup = first run, defaults, ok.
+/// - Main file unreadable/corrupt: try the .bak; success reports
+///   recovered_from_backup and the corrupt bytes are kept aside as
+///   .unreadable.<ts> (copy result is checked, never ignored).
+/// - Both unreadable (or a non-NotFound read error with no usable
+///   backup): recovery/read-only with defaults in memory only;
+///   can_persist=false so nothing overwrites the old data.
+pub fn load_store_with_health(path: &Path) -> (MuseStoreFile, StoreHealth) {
+  let bak = store_backup_path(path);
+  // The store file lives directly in the user data dir; attachment
+  // paths are re-validated against that directory on load.
+  let user_data_dir = path
+    .parent()
+    .filter(|p| !p.as_os_str().is_empty())
+    .map(|p| p.to_path_buf())
+    .unwrap_or_else(|| PathBuf::from("."));
+  match parse_store_file(path) {
+    Ok(parsed) => (normalize_loaded_store(parsed, &user_data_dir), StoreHealth::ok()),
+    Err(main_err) => {
+      let main_missing = main_err.kind() == io::ErrorKind::NotFound;
+      match parse_store_file(&bak) {
+        Ok(parsed) => {
+          if !main_missing {
+            // Keep corrupt main bytes aside; if even that copy fails we
+            // still recovered, but say so via the health message path:
+            // recovery succeeded, persistence may proceed because the
+            // .bak content is what will be written back.
+            let aside = path.with_extension(format!("unreadable.{}", now_ms()));
+            if fs::copy(path, &aside).is_err() {
+              return (
+                normalize_loaded_store(parsed, &user_data_dir),
+                StoreHealth::recovery_read_only(),
+              );
+            }
+          }
+          (
+            normalize_loaded_store(parsed, &user_data_dir),
+            StoreHealth::recovered_from_backup(),
+          )
+        }
+        Err(bak_err) => {
+          if main_missing && bak_err.kind() == io::ErrorKind::NotFound {
+            (create_default_store(), StoreHealth::ok())
+          } else {
+            if !main_missing {
+              let aside = path.with_extension(format!("unreadable.{}", now_ms()));
+              let _ = fs::copy(path, &aside);
+            }
+            (create_default_store(), StoreHealth::recovery_read_only())
+          }
+        }
+      }
     }
   }
+}
+
+pub fn load_store(path: &Path) -> MuseStoreFile {
+  load_store_with_health(path).0
+}
+
+fn write_file_fsync(path: &Path, bytes: &[u8]) -> io::Result<()> {
+  let mut opts = fs::OpenOptions::new();
+  opts.write(true).create(true).truncate(true);
+  #[cfg(unix)]
+  {
+    use std::os::unix::fs::OpenOptionsExt;
+    opts.mode(0o600);
+  }
+  let mut f = opts.open(path)?;
+  f.write_all(bytes)?;
+  f.sync_all()?;
+  Ok(())
+}
+
+#[cfg(unix)]
+fn fsync_dir(dir: &Path) -> io::Result<()> {
+  fs::File::open(dir)?.sync_all()
+}
+#[cfg(not(unix))]
+fn fsync_dir(_dir: &Path) -> io::Result<()> {
+  Ok(())
+}
+
+fn atomic_replace(tmp: &Path, dest: &Path) -> io::Result<()> {
+  fs::rename(tmp, dest)?;
+  if let Some(dir) = dest.parent() {
+    fsync_dir(dir)?;
+  }
+  Ok(())
+}
+
+/// Save with errors surfaced (Batch 1): previous good store is kept as
+/// an atomic .bak first, then tmp -> fsync -> rename -> fsync dir.
+/// Permissions are tightened to 0700 dir / 0600 files on unix,
+/// including pre-existing files. Callers must not persist while
+/// StoreHealth.can_persist is false.
+pub fn save_store_atomic_result(store: &MuseStoreFile, path: &Path) -> io::Result<()> {
+  let dir = path.parent().map(|d| d.to_path_buf()).unwrap_or_else(|| PathBuf::from("."));
+  fs::create_dir_all(&dir)?;
+  crate::batch1::ensure_private_dir(&dir)?;
+  let json = serde_json::to_string_pretty(store)
+    .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
+  // Atomic .bak of the previous store before replacing it.
+  if path.exists() {
+    let prev = fs::read(path)?;
+    // Only back up a parseable previous store; never overwrite a good
+    // .bak with corrupt bytes.
+    if serde_json::from_slice::<MuseStoreFile>(&prev).is_ok() {
+      let bak = store_backup_path(path);
+      let bak_tmp = path.with_extension(format!("bak.tmp.{}", uuid::Uuid::new_v4()));
+      write_file_fsync(&bak_tmp, &prev)?;
+      atomic_replace(&bak_tmp, &bak)?;
+      crate::batch1::set_private_file(&bak)?;
+    }
+  }
+  let tmp = path.with_extension(format!("tmp.{}", uuid::Uuid::new_v4()));
+  let result = (|| -> io::Result<()> {
+    write_file_fsync(&tmp, json.as_bytes())?;
+    atomic_replace(&tmp, path)?;
+    crate::batch1::set_private_file(path)?;
+    Ok(())
+  })();
+  if result.is_err() {
+    let _ = fs::remove_file(&tmp);
+  }
+  result
+}
+
+pub fn save_store_atomic(store: &MuseStoreFile, path: &Path) {
+  let _ = save_store_atomic_result(store, path);
 }
 
 #[cfg(test)]
@@ -1380,4 +1830,353 @@ mod tests {
     assert!(group_with_bindings("{}").thread_bindings.is_empty());
     assert!(group_with_bindings("null").thread_bindings.is_empty());
   }
+  #[test]
+  fn corrupt_store_recovers_from_backup() {
+    let dir = std::env::temp_dir().join(format!("muse-store-test-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("muse-switcher-store.json");
+    let mut store = super::create_default_store();
+    store.settings.theme = "dark".into();
+    super::save_store_atomic_result(&store, &path).unwrap();
+    // Second save creates the .bak of the first good store.
+    store.settings.theme = "light".into();
+    super::save_store_atomic_result(&store, &path).unwrap();
+    std::fs::write(&path, "{corrupt").unwrap();
+    let (loaded, health) = super::load_store_with_health(&path);
+    assert_eq!(health.status, "recovered_from_backup");
+    assert!(health.can_persist);
+    assert_eq!(loaded.settings.theme, "dark");
+    let _ = std::fs::remove_dir_all(&dir);
+  }
+
+  #[test]
+  fn corrupt_store_and_backup_is_read_only() {
+    let dir = std::env::temp_dir().join(format!("muse-store-test-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("muse-switcher-store.json");
+    std::fs::write(&path, "{corrupt").unwrap();
+    std::fs::write(super::store_backup_path(&path), "{also-corrupt").unwrap();
+    let (_loaded, health) = super::load_store_with_health(&path);
+    assert_eq!(health.status, "recovery_read_only");
+    assert!(!health.can_persist);
+    // Corrupt bytes must not have been overwritten by defaults.
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "{corrupt");
+    let _ = std::fs::remove_dir_all(&dir);
+  }
+
+  #[test]
+  fn missing_store_is_first_run_ok() {
+    let dir = std::env::temp_dir().join(format!("muse-store-test-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("muse-switcher-store.json");
+    let (_loaded, health) = super::load_store_with_health(&path);
+    assert_eq!(health.status, "ok");
+    assert!(health.can_persist);
+    let _ = std::fs::remove_dir_all(&dir);
+  }
+
+  #[cfg(unix)]
+  #[test]
+  fn saved_store_permissions_are_private() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = std::env::temp_dir().join(format!("muse-store-test-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("muse-switcher-store.json");
+    std::fs::write(&path, "{}").unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+    let store = super::create_default_store();
+    super::save_store_atomic_result(&store, &path).unwrap();
+    let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode, 0o600);
+    let dmode = std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777;
+    assert_eq!(dmode, 0o700);
+    let _ = std::fs::remove_dir_all(&dir);
+  }
+
+  // ---- Batch 1 revision items 1-2: team attachment paths ----
+
+  const TEAM_ID: &str = "123e4567-e89b-42d3-a456-426614174000";
+
+  fn temp_root(tag: &str) -> std::path::PathBuf {
+    let dir = std::env::temp_dir().join(format!(
+      "muse-attach-test-{tag}-{}",
+      uuid::Uuid::new_v4()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+  }
+
+  fn chat_with_attachments(
+    id: &str,
+    workflow_mode: &str,
+    paths: &[&str],
+  ) -> GroupChatRecord {
+    let attachments: Vec<serde_json::Value> = paths
+      .iter()
+      .enumerate()
+      .map(|(i, path)| {
+        serde_json::json!({
+          "id": format!("att-{i}"),
+          "name": "file.txt",
+          "mimeType": "text/plain",
+          "sizeBytes": 1,
+          "path": path,
+        })
+      })
+      .collect();
+    serde_json::from_value(serde_json::json!({
+      "id": id,
+      "name": "Team",
+      "members": [],
+      "createdAtMs": 1,
+      "messages": [{
+        "id": "m1",
+        "role": "user",
+        "sender": null,
+        "senderName": "You",
+        "content": "hi",
+        "createdAtMs": 1,
+        "status": "done",
+        "targets": [],
+        "error": null,
+        "stageLabel": null,
+        "hopDepth": 0,
+        "autoRoutedChannel": null,
+        "attachments": attachments,
+      }],
+      "sharedContext": "",
+      "sharedSkills": [],
+      "memberRoles": [],
+      "workflowMode": workflow_mode,
+      "maxRelayHops": 8,
+      "threadBindings": {},
+    }))
+    .unwrap()
+  }
+
+  #[test]
+  fn attachment_traversal_team_id_rejected_without_creating_files() {
+    let root = temp_root("traversal");
+    let base = root.join("data");
+    std::fs::create_dir_all(&base).unwrap();
+    // Even a stored chat whose id is the traversal string must not
+    // make it acceptable: the UUID check runs first.
+    let chats = vec![chat_with_attachments("../../evil", "room", &[])];
+    assert!(super::prepare_team_attachment_dir(&base, &chats, "../../evil").is_err());
+    assert!(super::prepare_team_attachment_dir(&base, &chats, "..\\..\\evil").is_err());
+    assert!(!base.join("team-attachments").exists());
+    assert!(!root.join("evil").exists());
+    assert_eq!(std::fs::read_dir(&base).unwrap().count(), 0);
+    let _ = std::fs::remove_dir_all(&root);
+  }
+
+  #[test]
+  fn attachment_unknown_or_non_room_team_rejected_without_creating_files() {
+    let root = temp_root("unknown");
+    let base = root.join("data");
+    std::fs::create_dir_all(&base).unwrap();
+    // Well-formed UUID, but no such team.
+    assert!(super::prepare_team_attachment_dir(&base, &[], TEAM_ID).is_err());
+    // Team exists but is not a workflow room.
+    let chats = vec![chat_with_attachments(TEAM_ID, "parallel", &[])];
+    assert!(super::prepare_team_attachment_dir(&base, &chats, TEAM_ID).is_err());
+    assert!(!base.join("team-attachments").exists());
+    assert_eq!(std::fs::read_dir(&base).unwrap().count(), 0);
+    let _ = std::fs::remove_dir_all(&root);
+  }
+
+  #[test]
+  fn attachment_uuid_must_be_strict_canonical() {
+    assert!(super::is_canonical_uuid(TEAM_ID));
+    assert!(!super::is_canonical_uuid(&TEAM_ID.to_uppercase()));
+    assert!(!super::is_canonical_uuid(&TEAM_ID.replace('-', "")));
+    assert!(!super::is_canonical_uuid(&format!("{{{TEAM_ID}}}")));
+    assert!(!super::is_canonical_uuid(&format!(" {TEAM_ID}")));
+    assert!(!super::is_canonical_uuid("../../etc/passwd"));
+  }
+
+  #[cfg(unix)]
+  #[test]
+  fn attachment_dirs_are_private_and_symlink_root_is_refused() {
+    use std::os::unix::fs::PermissionsExt;
+    let root = temp_root("private");
+    let base = root.join("data");
+    std::fs::create_dir_all(&base).unwrap();
+    let chats = vec![chat_with_attachments(TEAM_ID, "room", &[])];
+    let dir = super::prepare_team_attachment_dir(&base, &chats, TEAM_ID).unwrap();
+    let root_mode =
+      std::fs::metadata(base.join("team-attachments")).unwrap().permissions().mode() & 0o777;
+    assert_eq!(root_mode, 0o700);
+    let dir_mode = std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777;
+    assert_eq!(dir_mode, 0o700);
+
+    // A pre-planted symlink at team-attachments/ must be refused,
+    // never followed into the outside directory.
+    let base2 = root.join("data2");
+    let outside = root.join("outside");
+    std::fs::create_dir_all(&base2).unwrap();
+    std::fs::create_dir_all(&outside).unwrap();
+    std::os::unix::fs::symlink(&outside, base2.join("team-attachments")).unwrap();
+    assert!(super::prepare_team_attachment_dir(&base2, &chats, TEAM_ID).is_err());
+    assert!(!outside.join(TEAM_ID).exists());
+    let _ = std::fs::remove_dir_all(&root);
+  }
+
+  #[cfg(unix)]
+  #[test]
+  fn attachment_file_write_is_create_new_0600() {
+    use std::os::unix::fs::PermissionsExt;
+    let root = temp_root("filemode");
+    let path = root.join("att.txt");
+    super::write_new_private_file(&path, b"hello").unwrap();
+    let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode, 0o600);
+    // Second write to the same path fails and leaves content intact.
+    assert!(super::write_new_private_file(&path, b"overwrite").is_err());
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "hello");
+    let _ = std::fs::remove_dir_all(&root);
+  }
+
+  #[test]
+  fn validated_attachment_path_rejects_absolute_outside_and_traversal() {
+    let root = temp_root("validated");
+    let base = root.join("data");
+    std::fs::create_dir_all(&base).unwrap();
+    let chats = vec![chat_with_attachments(TEAM_ID, "room", &[])];
+    let dir = super::prepare_team_attachment_dir(&base, &chats, TEAM_ID).unwrap();
+    let legit = dir.join("att-file.txt");
+    super::write_new_private_file(&legit, b"ok").unwrap();
+    assert_eq!(
+      super::validated_team_attachment_path(&base, TEAM_ID, &legit.to_string_lossy()),
+      Some(std::fs::canonicalize(&legit).unwrap())
+    );
+
+    // Absolute path outside the attachment directory.
+    let outside = root.join("secret.txt");
+    std::fs::write(&outside, "secret").unwrap();
+    assert_eq!(
+      super::validated_team_attachment_path(&base, TEAM_ID, &outside.to_string_lossy()),
+      None
+    );
+    // Traversal spelling that resolves back inside is still refused.
+    let traversal = format!(
+      "{}/team-attachments/{TEAM_ID}/../{TEAM_ID}/att-file.txt",
+      base.to_string_lossy()
+    );
+    assert_eq!(
+      super::validated_team_attachment_path(&base, TEAM_ID, &traversal),
+      None
+    );
+    // Another team's directory, relative path, and empty path.
+    let other = format!(
+      "{}/team-attachments/123e4567-e89b-42d3-a456-426614174001/att-file.txt",
+      base.to_string_lossy()
+    );
+    assert_eq!(
+      super::validated_team_attachment_path(&base, TEAM_ID, &other),
+      None
+    );
+    assert_eq!(
+      super::validated_team_attachment_path(&base, TEAM_ID, "team-attachments/x"),
+      None
+    );
+    assert_eq!(super::validated_team_attachment_path(&base, TEAM_ID, ""), None);
+
+    // Removal through the validated path works once; an outside
+    // path is never removed.
+    assert!(!super::remove_validated_team_attachment(
+      &base,
+      TEAM_ID,
+      &outside.to_string_lossy()
+    ));
+    assert!(outside.exists());
+    assert!(super::remove_validated_team_attachment(
+      &base,
+      TEAM_ID,
+      &legit.to_string_lossy()
+    ));
+    assert!(!legit.exists());
+    let _ = std::fs::remove_dir_all(&root);
+  }
+
+  #[cfg(unix)]
+  #[test]
+  fn validated_attachment_path_rejects_symlink_escape() {
+    let root = temp_root("symlink");
+    let base = root.join("data");
+    std::fs::create_dir_all(&base).unwrap();
+    let chats = vec![chat_with_attachments(TEAM_ID, "room", &[])];
+    let dir = super::prepare_team_attachment_dir(&base, &chats, TEAM_ID).unwrap();
+    let outside = root.join("secret.txt");
+    std::fs::write(&outside, "secret").unwrap();
+    let link = dir.join("att-link.txt");
+    std::os::unix::fs::symlink(&outside, &link).unwrap();
+    assert_eq!(
+      super::validated_team_attachment_path(&base, TEAM_ID, &link.to_string_lossy()),
+      None
+    );
+    assert!(!super::remove_validated_team_attachment(
+      &base,
+      TEAM_ID,
+      &link.to_string_lossy()
+    ));
+    assert!(outside.exists());
+    let _ = std::fs::remove_dir_all(&root);
+  }
+
+  #[test]
+  fn sanitize_keeps_only_validated_paths_and_blank_clears_all() {
+    let root = temp_root("sanitize");
+    let base = root.join("data");
+    std::fs::create_dir_all(&base).unwrap();
+    let setup = vec![chat_with_attachments(TEAM_ID, "room", &[])];
+    let dir = super::prepare_team_attachment_dir(&base, &setup, TEAM_ID).unwrap();
+    let legit = dir.join("att-file.txt");
+    super::write_new_private_file(&legit, b"ok").unwrap();
+    let legit_str = legit.to_string_lossy().to_string();
+    let outside = root.join("secret.txt");
+    std::fs::write(&outside, "secret").unwrap();
+
+    // Load sanitation: legit path kept (canonical), foreign path blanked.
+    let mut chats = vec![chat_with_attachments(
+      TEAM_ID,
+      "room",
+      &[&legit_str, &outside.to_string_lossy()],
+    )];
+    super::sanitize_group_chat_attachment_paths(&mut chats, &base);
+    let atts = &chats[0].messages[0].attachments;
+    assert_eq!(
+      atts[0].path,
+      std::fs::canonicalize(&legit).unwrap().to_string_lossy().to_string()
+    );
+    assert_eq!(atts[1].path, "");
+
+    // Export/import blanking: even the legit path is cleared.
+    super::blank_group_chat_attachment_paths(&mut chats);
+    assert!(chats[0].messages[0].attachments.iter().all(|a| a.path.is_empty()));
+    let _ = std::fs::remove_dir_all(&root);
+  }
+
+  #[test]
+  fn load_blanks_unvalidated_attachment_paths() {
+    let root = temp_root("load");
+    let base = root.join("data");
+    std::fs::create_dir_all(&base).unwrap();
+    let outside = root.join("secret.txt");
+    std::fs::write(&outside, "secret").unwrap();
+    let mut store = super::create_default_store();
+    store.group_chats = vec![chat_with_attachments(
+      TEAM_ID,
+      "room",
+      &[&outside.to_string_lossy()],
+    )];
+    let path = base.join("muse-switcher-store.json");
+    super::save_store_atomic_result(&store, &path).unwrap();
+    let (loaded, health) = super::load_store_with_health(&path);
+    assert_eq!(health.status, "ok");
+    assert_eq!(loaded.group_chats[0].messages[0].attachments[0].path, "");
+    assert!(outside.exists());
+    let _ = std::fs::remove_dir_all(&root);
+  }
+
 }

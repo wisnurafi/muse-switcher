@@ -85,6 +85,10 @@ export interface MuseDesktopApi {
   openMetaAccountCenter: (accountId: string) => Promise<ManagerSnapshot>;
   openMuseSpaces: (accountId: string) => Promise<ManagerSnapshot>;
   openExternalUrl: (url: string) => Promise<void>;
+  // Batch 1: open the last allowlist-blocked navigation in the system
+  // browser. Backend keeps the full URL internal; renderer only ever
+  // sends the opaque id from snapshot.lastBlockedNavigation.
+  openBlockedNavigation: (payload: { id: string }) => Promise<void>;
   revealDownload: (path?: string) => Promise<boolean>;
   cancelDownload: (id: string) => Promise<ManagerSnapshot>;
   clearFinishedDownloads: () => Promise<ManagerSnapshot>;
@@ -343,6 +347,7 @@ export function createNativeMuseApi(): MuseDesktopApi {
     openMetaAccountCenter: (accountId) => invoke("openMetaAccountCenter", accountId),
     openMuseSpaces: (accountId) => invoke("openMuseSpaces", accountId),
     openExternalUrl: (url) => invoke("openExternalUrl", url),
+    openBlockedNavigation: (payload) => invoke("openBlockedNavigation", payload),
     revealDownload: (path) => invoke("revealDownload", path ?? ""),
     cancelDownload: (id) => invoke("cancelDownload", id),
     clearFinishedDownloads: () => invoke("clearFinishedDownloads"),
