@@ -2,6 +2,19 @@ import qrcode from "qrcode-generator";
 import { HELP_SECTIONS, helpList, helpText } from "../shared/help-content";
 import { renderMarkdown } from "../shared/markdown";
 import {
+  normalizeBlockedNavigation,
+  normalizeStoreHealth,
+  storeHealthAllowsMutation,
+  storeHealthBannerDismissible,
+  storeHealthBannerKind,
+  storeHealthSuppressesSuccess,
+  updateAssetReasonText,
+  updateAssetView,
+  updateMessageText,
+  type BlockedNavigation,
+  type StoreHealth,
+} from "../shared/batch1-status";
+import {
   TOOLBAR_COLLAPSED_KEY,
   parseToolbarCollapsed,
   serializeToolbarCollapsed,
@@ -45,6 +58,8 @@ const api: MuseDesktopApi = createNativeMuseApi();
 let snapshot: ManagerSnapshot | null = null;
 let localToast: { text: string; isError: boolean } | null = null;
 let dismissedSnapshotNotice: string | null = null;
+let dismissedStoreHealthKey: string | null = null;
+let dismissedBlockedNavigationKey: string | null = null;
 let toastTimer: number | null = null;
 let lastSnapshotJson = "";
 
@@ -585,6 +600,192 @@ function sysText(text: string): string {
   return lang === "en-US" ? translateZhToEn(text) : lang === "id-ID" ? translateToIndonesian(text) : translateToChinese(text);
 }
 
+function currentStoreHealth(): StoreHealth {
+  return normalizeStoreHealth(snapshot?.storeHealth);
+}
+
+function currentBlockedNavigation(): BlockedNavigation | null {
+  return normalizeBlockedNavigation(snapshot?.lastBlockedNavigation);
+}
+
+function batch1Lang(): "id-ID" | "en-US" | "zh-CN" {
+  return resolveLang(languagePref);
+}
+
+/** Update message from stable code; legacy message only as fallback. */
+function updateText(
+  upd: ManagerSnapshot["updateState"],
+  fallback: string
+): string {
+  return updateMessageText(upd, batch1Lang()) ?? (upd?.message ? sysText(upd.message) : fallback);
+}
+
+function storeHealthDefaultMessage(health: StoreHealth): string {
+  if (health.status === "recovered_from_backup") {
+    return tri(
+      "Your saved data was recovered from a backup. You can keep working.",
+      "Data tersimpan dipulihkan dari cadangan. Kamu bisa lanjut bekerja.",
+      "已从备份恢复保存的数据，可以继续使用。"
+    );
+  }
+  if (health.status === "recovery_read_only") {
+    return tri(
+      "Saved data could not be read, so changes are paused to protect it. Your existing data was not overwritten.",
+      "Data tersimpan tidak bisa dibaca, jadi perubahan dijeda untuk melindunginya. Data yang ada tidak ditimpa.",
+      "保存的数据无法读取，为保护数据已暂停更改，现有数据未被覆盖。"
+    );
+  }
+  if (health.status === "save_error") {
+    return tri(
+      "The latest change could not be saved yet. It will keep retrying; do not treat it as saved.",
+      "Perubahan terakhir belum bisa disimpan. Aplikasi akan terus mencoba; jangan anggap sudah tersimpan.",
+      "最新更改尚未保存成功，应用会继续重试，请勿视为已保存。"
+    );
+  }
+  return "";
+}
+
+function renderStoreHealthBanner(style = ""): string {
+  const health = currentStoreHealth();
+  const kind = storeHealthBannerKind(health);
+  if (kind === "none") return "";
+  const key = `${health.status}|${health.message ?? ""}`;
+  if (storeHealthBannerDismissible(health) && dismissedStoreHealthKey === key) return "";
+  const text = health.message || storeHealthDefaultMessage(health);
+  const dismiss = storeHealthBannerDismissible(health)
+    ? `<button class="notice-bar-close" data-dismiss-store-health="1" title="${esc(tri("Dismiss", "Tutup", "关闭"))}" aria-label="${esc(tri("Dismiss", "Tutup", "关闭"))}">${ICO.close}</button>`
+    : "";
+  return `<div class="notice-bar store-health ${kind}" role="${kind === "error" ? "alert" : "status"}" ${style ? `style="${style}"` : ""}>
+      <span class="notice-bar-text">${esc(text)}</span>${dismiss}
+    </div>`;
+}
+
+function renderBlockedNavigationBanner(style = ""): string {
+  const blocked = currentBlockedNavigation();
+  if (!blocked) return "";
+  const key = `${blocked.id}|${blocked.atMs}`;
+  if (dismissedBlockedNavigationKey === key) return "";
+  const text = tri(
+    `Navigation to ${blocked.host} was blocked inside the app.`,
+    `Navigasi ke ${blocked.host} diblokir di dalam aplikasi.`,
+    `应用内已阻止导航到 ${blocked.host}。`
+  );
+  const openBtn = blocked.canOpenExternal
+    ? `<button class="btn xs" data-open-blocked-navigation="1">${esc(tri("Open in browser", "Buka di browser", "在浏览器中打开"))}</button>`
+    : "";
+  return `<div class="notice-bar blocked-navigation" role="status" ${style ? `style="${style}"` : ""}>
+      <span class="notice-bar-text">${esc(text)}</span>${openBtn}
+      <button class="notice-bar-close" data-dismiss-blocked-navigation="1" title="${esc(tri("Dismiss", "Tutup", "关闭"))}" aria-label="${esc(tri("Dismiss", "Tutup", "关闭"))}">${ICO.close}</button>
+    </div>`;
+}
+
+/**
+ * Notice stack with Batch 1 priority: store-health banner first and
+ * never covered by toast, then blocked navigation, then toast/notice.
+ * The backend notice naming the blocked host is not duplicated.
+ */
+function renderNoticeStack(style = "", withClose = false): string {
+  const parts: string[] = [];
+  const health = renderStoreHealthBanner(style);
+  if (health) parts.push(health);
+  const blocked = renderBlockedNavigationBanner(style);
+  if (blocked) parts.push(blocked);
+  const blockedNav = currentBlockedNavigation();
+  const noticeIsBlockedHost =
+    Boolean(blockedNav && snapshot?.notice && snapshot.notice.includes(blockedNav.host));
+  if (localToast) {
+    parts.push(
+      `<div class="notice-bar ${localToast.isError ? "error" : ""}" ${style ? `style="${style}"` : ""}><span class="notice-bar-text">${esc(localToast.text)}</span>${
+        withClose
+          ? `<button class="notice-bar-close" id="btn-dismiss-notice" title="Dismiss">${ICO.close}</button>`
+          : ""
+      }</div>`
+    );
+  } else if (
+    snapshot?.notice &&
+    snapshot.notice !== dismissedSnapshotNotice &&
+    !noticeIsBlockedHost
+  ) {
+    parts.push(
+      `<div class="notice-bar" ${style ? `style="${style}"` : ""}><span class="notice-bar-text">${esc(sysText(snapshot.notice))}</span>${
+        withClose
+          ? `<button class="notice-bar-close" id="btn-dismiss-notice" title="Dismiss">${ICO.close}</button>`
+          : ""
+      }</div>`
+    );
+  }
+  return parts.join("");
+}
+
+const READ_ONLY_ALLOWED_IDS = new Set([
+  "btn-dismiss-notice",
+  "btn-toggle-sidebar",
+  "btn-toggle-toolbar",
+  "btn-toggle-mini-mode",
+  "btn-open-update-modal",
+  "btn-open-downloads-modal",
+  "btn-check-updates",
+  "btn-open-update-modal-settings",
+  "btn-open-release-url",
+  "btn-modal-recheck",
+  "btn-cancel-modal",
+  "btn-close-modal",
+  "btn-dismiss-update-later",
+  "btn-empty-check-update",
+  "btn-team-feed-new",
+  "btn-muse-back",
+  "btn-muse-forward",
+  "btn-muse-home",
+  "btn-muse-copy-url",
+  "btn-reload-muse",
+  "btn-refresh-all",
+  "btn-refresh-cur-quota",
+  "btn-lock-now",
+  "btn-settings-lock-now",
+  "btn-unlock-pin",
+  "lock-pin-input",
+  "btn-wd-test",
+  "btn-test-proxy",
+  "btn-open-downloads-dir",
+]);
+
+/**
+ * recovery_read_only: disable every data-mutating control in the
+ * rendered DOM. Navigation, search, update check, external-open and
+ * close/dismiss stay usable. Backend rejection is the second fence.
+ */
+function applyStoreHealthLock(): void {
+  const health = currentStoreHealth();
+  document.documentElement.dataset.storeHealth = health.status;
+  if (storeHealthAllowsMutation(health)) return;
+  const title = tri(
+    "Paused while saved data is read-only",
+    "Dijeda selama data tersimpan hanya-baca",
+    "保存的数据为只读时已暂停"
+  );
+  document
+    .querySelectorAll<HTMLElement>("button, input, select, textarea")
+    .forEach((el) => {
+      if (el.id && READ_ONLY_ALLOWED_IDS.has(el.id)) return;
+      if (el.hasAttribute("data-nav")) return;
+      if (el.id && el.id.includes("search")) return;
+      if (el.classList.contains("notice-bar-close")) return;
+      if (el.hasAttribute("data-open-blocked-navigation")) return;
+      if (el.hasAttribute("data-open-release-url")) return;
+      const control = el as HTMLButtonElement | HTMLInputElement;
+      control.disabled = true;
+      el.setAttribute("aria-disabled", "true");
+      if (!el.title) el.title = title;
+    });
+  document
+    .querySelectorAll<HTMLElement>("[data-select-account], [data-select-team], [data-select-group]")
+    .forEach((el) => {
+      el.setAttribute("aria-disabled", "true");
+      el.style.pointerEvents = "none";
+      el.style.opacity = "0.65";
+    });
+}
+
 function showToast(text: string, isError = false): void {
   const displayText = sysText(text);
   localToast = { text: displayText, isError };
@@ -622,7 +823,9 @@ async function toggleSidebar(): Promise<void> {
 async function runAction<T>(fn: () => Promise<T>, successMsg?: string): Promise<T | null> {
   try {
     const res = await fn();
-    if (successMsg) showToast(successMsg, false);
+    if (successMsg && !storeHealthSuppressesSuccess(currentStoreHealth())) {
+      showToast(successMsg, false);
+    }
     return res;
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
@@ -1187,18 +1390,7 @@ function platformRuntimeLabel(): string {
 function renderSidebar(): string {
   if (!snapshot || !sectionHasSidebar(snapshot.activeSection)) return "";
 
-  const showSnapshotNotice = snapshot.notice && snapshot.notice !== dismissedSnapshotNotice;
-  const noticeHtml = localToast
-    ? `<div class="notice-bar ${localToast.isError ? "error" : ""}">
-        <span class="notice-bar-text">${esc(localToast.text)}</span>
-        <button class="notice-bar-close" id="btn-dismiss-notice" title="Dismiss">${ICO.close}</button>
-      </div>`
-    : showSnapshotNotice
-      ? `<div class="notice-bar">
-          <span class="notice-bar-text">${esc(sysText(snapshot.notice!))}</span>
-          <button class="notice-bar-close" id="btn-dismiss-notice" title="Dismiss">${ICO.close}</button>
-        </div>`
-      : "";
+  const noticeHtml = renderNoticeStack("", true);
 
   const collapsedCls = sidebarCollapsed ? "collapsed" : "";
 
@@ -2528,11 +2720,7 @@ function renderSkillsPluginsStage(): string {
 function renderSyncStage(): string {
   if (!snapshot) return `<main class="stage"></main>`;
   const wd = snapshot.settings.webdav;
-  const noticeHtml = localToast
-    ? `<div class="notice-bar ${localToast.isError ? "error" : ""}" style="margin:0">${esc(localToast.text)}</div>`
-    : snapshot.notice
-      ? `<div class="notice-bar" style="margin:0">${esc(sysText(snapshot.notice))}</div>`
-      : "";
+  const noticeHtml = renderNoticeStack("margin:0");
 
   return `
     <main class="stage">
@@ -2614,12 +2802,19 @@ function renderSettingsStage(): string {
   const isChecking = upd?.status === "checking";
   const isUpdating = upd?.status === "downloading" || upd?.status === "installing";
   const pct = Math.round((upd?.progress || 0) * 100);
+  const assetView = updateAssetView(upd);
+  const updDesc = assetView.unavailable
+    ? updateAssetReasonText(assetView, batch1Lang())
+    : updateText(
+        upd,
+        tri(
+          "Check GitHub Releases for new versions, with one-click download, automatic replacement, and restart.",
+          "Periksa GitHub Releases untuk versi baru, dengan unduhan satu klik, penggantian otomatis, dan mulai ulang.",
+          "检查 GitHub Releases 的新版本，支持一键下载、自动替换并重启。"
+        )
+      );
 
-  const noticeHtml = localToast
-    ? `<div class="notice-bar ${localToast.isError ? "error" : ""}" style="margin:0">${esc(localToast.text)}</div>`
-    : snapshot.notice
-      ? `<div class="notice-bar" style="margin:0">${esc(sysText(snapshot.notice))}</div>`
-      : "";
+  const noticeHtml = renderNoticeStack("margin:0");
 
   return `
     <main class="stage">
@@ -2647,21 +2842,23 @@ function renderSettingsStage(): string {
                         : ""
                   }
                 </div>
-                <div class="panel-card-desc">${esc(upd?.message || "Check GitHub Releases for new versions, with one-click download, automatic replacement, and restart.")}</div>
+                <div class="panel-card-desc">${esc(updDesc)}</div>
               </div>
               <div class="field-row">
                 <button class="btn sm" id="btn-check-updates" ${isChecking || isUpdating ? "disabled" : ""}>${ICO.refresh} ${isChecking ? "Checking…" : "Check for updates"}</button>
                 ${
-                  upd?.hasUpdate
-                    ? `<button class="btn sm primary" id="btn-open-update-modal-settings" ${isUpdating ? "disabled" : ""}>${ICO.download} ${isUpdating ? `Updating ${pct}%` : "Update automatically now"}</button>`
-                    : ""
+                  upd?.hasUpdate && assetView.unavailable && upd.releaseUrl
+                    ? `<button class="btn sm primary" data-open-release-url="1">${esc(tri("Open GitHub release", "Buka rilis GitHub", "打开 GitHub 发布页"))}</button>`
+                    : upd?.hasUpdate
+                      ? `<button class="btn sm primary" id="btn-open-update-modal-settings" ${isUpdating ? "disabled" : ""}>${ICO.download} ${isUpdating ? `${esc(tri("Updating", "Memperbarui", "更新中"))} ${pct}%` : esc(tri("Update automatically now", "Perbarui otomatis sekarang", "立即自动更新"))}</button>`
+                      : ""
                 }
               </div>
             </div>
             ${
               isUpdating
                 ? `<div class="update-banner">
-                    <div class="quota-row"><strong data-upd-progress-msg="1">${esc(upd?.message || "Updating…")}</strong><span data-upd-progress-pct="1">${pct}%</span></div>
+                    <div class="quota-row"><strong data-upd-progress-msg="1">${esc(updateText(upd, tri("Updating…", "Memperbarui…", "更新中…")))}</strong><span data-upd-progress-pct="1">${pct}%</span></div>
                     <div class="quota-bar"><div class="quota-fill" data-upd-progress-bar="1" style="width:${pct}%"></div></div>
                   </div>`
                 : ""
@@ -3273,6 +3470,7 @@ function renderModal(): string {
 
   if (modal.kind === "update") {
     const upd = snapshot.updateState;
+    const assetView = updateAssetView(upd);
     const isBusy = upd?.status === "downloading" || upd?.status === "installing" || upd?.status === "checking";
     const pct = Math.round((upd?.progress || 0) * 100);
     return `
@@ -3296,16 +3494,18 @@ function renderModal(): string {
             ${
               upd?.status === "downloading" || upd?.status === "installing"
                 ? `<div class="update-banner">
-                    <div class="quota-row"><strong data-upd-progress-msg="1">${esc(upd.message || "Updating automatically…")}</strong><span data-upd-progress-pct="1">${pct}%</span></div>
+                    <div class="quota-row"><strong data-upd-progress-msg="1">${esc(updateText(upd, tri("Updating automatically…", "Memperbarui otomatis…", "正在自动更新…")))}</strong><span data-upd-progress-pct="1">${pct}%</span></div>
                     <div class="quota-bar"><div class="quota-fill" data-upd-progress-bar="1" style="width:${pct}%"></div></div>
                   </div>`
                 : upd?.status === "error"
                   ? `<div class="update-error-banner">
                       <strong>⚠️ Auto-update failed (not restarted)</strong>
-                      <div>${esc(upd.message || "Network connection interrupted, download incomplete")}</div>
+                      <div>${esc(updateText(upd, tri("Network connection interrupted, download incomplete", "Koneksi jaringan terputus, unduhan belum selesai", "网络连接中断，下载未完成")))}</div>
                       <div class="err-tip">Click "Retry auto-update" below to retry automatically via the compatibility channel; if the network is still limited, click "Go to GitHub" to download the installer manually and install it by overwriting.</div>
                     </div>`
-                  : `<div class="hint-text">${esc(upd?.message || "")}</div>`
+                  : assetView.unavailable
+                    ? `<div class="update-error-banner" role="status"><div>${esc(updateAssetReasonText(assetView, batch1Lang()))}</div></div>`
+                    : `<div class="hint-text">${esc(updateText(upd, ""))}</div>`
             }
             ${
               upd?.releaseNotes
@@ -3316,15 +3516,18 @@ function renderModal(): string {
           <div class="modal-foot">
             ${
               upd?.releaseUrl
-                ? `<button class="btn" id="btn-open-release-url">Go to GitHub</button>`
+                ? `<button class="btn ${assetView.unavailable ? "primary" : ""}" id="btn-open-release-url" data-open-release-url="1">${esc(tri("Go to GitHub", "Buka GitHub", "前往 GitHub"))}</button>`
                 : ""
             }
             ${
-              upd?.hasUpdate && upd.downloadUrl
-                ? `<button class="btn" id="btn-dismiss-update-later" ${isBusy ? "disabled" : ""}>Later</button>
-                   <button class="btn primary" id="btn-install-update-now" ${isBusy ? "disabled" : ""}>${ICO.download} ${isBusy ? "Updating…" : upd.status === "error" ? "Retry auto-update" : "Update automatically & restart now"}</button>`
-                : `<button class="btn" id="btn-modal-recheck" ${isBusy ? "disabled" : ""}>${ICO.refresh} Check again</button>
-                   <button class="btn primary" id="btn-cancel-modal">Got it</button>`
+              upd?.hasUpdate && upd.downloadUrl && !assetView.unavailable
+                ? `<button class="btn" id="btn-dismiss-update-later" ${isBusy ? "disabled" : ""}>${esc(tri("Later", "Nanti", "稍后"))}</button>
+                   <button class="btn primary" id="btn-install-update-now" ${isBusy ? "disabled" : ""}>${ICO.download} ${isBusy ? esc(tri("Updating…", "Memperbarui…", "更新中…")) : upd.status === "error" ? esc(tri("Retry auto-update", "Coba lagi update otomatis", "重试自动更新")) : esc(tri("Update automatically & restart now", "Perbarui otomatis & mulai ulang sekarang", "立即自动更新并重启"))}</button>`
+                : assetView.unavailable
+                  ? `<button class="btn" id="btn-modal-recheck" ${isBusy ? "disabled" : ""}>${ICO.refresh} ${esc(tri("Check again", "Periksa lagi", "重新检查"))}</button>
+                     <button class="btn" id="btn-cancel-modal">${esc(tri("Close", "Tutup", "关闭"))}</button>`
+                  : `<button class="btn" id="btn-modal-recheck" ${isBusy ? "disabled" : ""}>${ICO.refresh} ${esc(tri("Check again", "Periksa lagi", "重新检查"))}</button>
+                     <button class="btn primary" id="btn-cancel-modal">${esc(tri("Got it", "Mengerti", "知道了"))}</button>`
             }
           </div>
         </div>
@@ -4123,6 +4326,7 @@ function render(): void {
   }
 
   bindEvents();
+  applyStoreHealthLock();
   void syncOffice();
 
   const nextSidebar = document.querySelector(".sidebar-body");
@@ -5130,6 +5334,41 @@ function bindEvents(): void {
       dismissedSnapshotNotice = snapshot.notice;
     }
     render();
+  });
+
+  document.querySelectorAll<HTMLElement>("[data-dismiss-store-health]").forEach((el) => {
+    el.addEventListener("click", () => {
+      const health = currentStoreHealth();
+      if (storeHealthBannerDismissible(health)) {
+        dismissedStoreHealthKey = `${health.status}|${health.message ?? ""}`;
+        render();
+      }
+    });
+  });
+
+  document.querySelectorAll<HTMLElement>("[data-dismiss-blocked-navigation]").forEach((el) => {
+    el.addEventListener("click", () => {
+      const blocked = currentBlockedNavigation();
+      if (blocked) {
+        dismissedBlockedNavigationKey = `${blocked.id}|${blocked.atMs}`;
+        render();
+      }
+    });
+  });
+
+  document.querySelectorAll<HTMLElement>("[data-open-blocked-navigation]").forEach((el) => {
+    el.addEventListener("click", () => {
+      const blocked = currentBlockedNavigation();
+      if (!blocked || !blocked.canOpenExternal) return;
+      void runAction(() => api.openBlockedNavigation({ id: blocked.id }));
+    });
+  });
+
+  document.querySelectorAll<HTMLElement>("[data-open-release-url]:not(#btn-open-release-url)").forEach((el) => {
+    el.addEventListener("click", () => {
+      const url = snapshot?.updateState?.releaseUrl;
+      if (url) void runAction(() => api.openExternalUrl(url));
+    });
   });
 
   document.getElementById("btn-refresh-all")?.addEventListener("click", () => {
@@ -6420,6 +6659,13 @@ function patchUpdateProgressInPlace(next: ManagerSnapshot): boolean {
   if (!bothUpdating) return false;
   if (snapshot?.activeSection !== next.activeSection) return false;
   if (snapshot?.notice !== next.notice) return false;
+  if (JSON.stringify(snapshot?.storeHealth ?? null) !== JSON.stringify(next.storeHealth ?? null)) return false;
+  if (
+    JSON.stringify(snapshot?.lastBlockedNavigation ?? null) !==
+    JSON.stringify(next.lastBlockedNavigation ?? null)
+  ) {
+    return false;
+  }
 
   const pct = Math.round((nextUpd.progress || 0) * 100);
   const bars = document.querySelectorAll<HTMLElement>("[data-upd-progress-bar]");
@@ -6432,12 +6678,12 @@ function patchUpdateProgressInPlace(next: ManagerSnapshot): boolean {
     el.textContent = `${pct}%`;
   });
   document.querySelectorAll<HTMLElement>("[data-upd-progress-msg]").forEach((el) => {
-    el.textContent = nextUpd.message || "Updating automatically…";
+    el.textContent = updateText(nextUpd, tri("Updating automatically…", "Memperbarui otomatis…", "正在自动更新…"));
   });
   const topPill = document.getElementById("btn-open-update-modal");
-  if (topPill) topPill.innerHTML = `${ICO.download} Updating ${pct}%`;
+  if (topPill) topPill.innerHTML = `${ICO.download} ${esc(tri("Updating", "Memperbarui", "更新中"))} ${pct}%`;
   const setBtn = document.getElementById("btn-open-update-modal-settings");
-  if (setBtn) setBtn.innerHTML = `${ICO.download} Updating ${pct}%`;
+  if (setBtn) setBtn.innerHTML = `${ICO.download} ${esc(tri("Updating", "Memperbarui", "更新中"))} ${pct}%`;
   return true;
 }
 

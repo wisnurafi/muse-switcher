@@ -13,21 +13,24 @@ use crate::group_engine::{
   EligibleMember,
 };
 use crate::models::{
-  ensure_builtin_plugins, generate_random_hex, generate_relay_e2ee_key, load_store,
-  merge_site_adapters, now_ms, resolve_adapter_for_host, save_store_atomic, AccountBotState,
+  blank_group_chat_attachment_paths, ensure_builtin_plugins, generate_random_hex,
+  generate_relay_e2ee_key, load_store_with_health, merge_site_adapters, now_ms,
+  prepare_team_attachment_dir, remove_validated_team_attachment, resolve_adapter_for_host,
+  save_store_atomic_result, store_backup_path, validate_team_room_for_attachments,
+  validated_team_attachment_path, write_new_private_file, AccountBotState,
   AccountPageError, AutoApproveLogEntry, BackupPayload, CookieSpec, DownloadItemRecord, ExternalAgentRecord,
   GroupChatMessage, GroupChatRecord, GroupMemberRole, GroupSharedSkill, ManagerSnapshot, MemberKey,
   PlainCookieBackup, PlainCookieBackupAccount,
   MuseAccountRecord, MuseStoreFile, PluginSlashCommand, QuickPromptRecord, QuotaDetail, RelayState,
   SiteAdapterConfig, SiteAdaptersSnapshot, SkillRecord, SyncImportSummary, TeamAttachment,
-  TeamMemberProfile, TeamReaction, TeamTask, TeamTaskActivity, UpdateState, WebDavConfig,
+  LastBlockedNavigation, StoreHealth, TeamMemberProfile, TeamReaction, TeamTask, TeamTaskActivity, UpdateState, WebDavConfig,
 };
 use crate::muse_scripts;
 use crate::team_engine::{
   apply_team_actions, apply_team_reactions, build_team_prompt, default_team_profiles,
   member_display_name, parse_team_reply, TeamTurnBudget, TEAM_COLORS,
 };
-use crate::updater::{download_and_launch_windows_installer, fetch_latest_github_release};
+use crate::updater::{download_and_install_verified, fetch_latest_github_release, VerifiedUpdate};
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
@@ -45,6 +48,81 @@ const SPLIT_HEADER_HEIGHT: f64 = 32.0;
 const SPLIT_DIVIDER_WIDTH: f64 = 6.0;
 const MAX_WARM_VIEWS: usize = 8;
 const AUTO_ROUTE_COOLDOWN_MS: i64 = 45_000;
+
+/// Methods allowed while the store is in recovery/read-only mode
+/// (Batch 1 revision item 3). Conservative allowlist, audited against
+/// every dispatch/relay arm: snapshot and reads, ephemeral window /
+/// navigation state that is never persisted, external-open of an
+/// already-validated target, and pure probes/checks with no store
+/// write, no persist, and no network write. Everything else is a
+/// mutation for this gate — including look-alikes that secretly
+/// write: `selectAccount` (persists last-active), `setUiLanguage`
+/// (persists settings), `refreshAccountQuota` (probe rewrites
+/// account fields), `scanLocalSkillsFolder` (imports),
+/// `testWebDav` (persists the WebDAV config before probing),
+/// `freeBackgroundMemory`/`cancelDownload` (destructive ephemeral
+/// state), exports (file writes, secret reads), and unknown methods.
+fn is_read_only_dispatch_method(method: &str) -> bool {
+  matches!(
+    method,
+    // Snapshot / reads.
+    "getSnapshot"
+      | "scanScheduledTasks"
+      | "readActiveMuseLatestReply"
+      | "readAccountLatestReply"
+      // Ephemeral window/navigation state only; never persisted.
+      // selectGroupChat/selectTeam only move the active pointer,
+      // unlike selectAccount which persists last-active.
+      | "setSection"
+      | "setModalOpen"
+      | "setSidebarCollapsed"
+      | "startWindowDrag"
+      | "toggleWindowZoom"
+      | "setMiniMode"
+      | "setSplitView"
+      | "setActiveMuseZoom"
+      | "selectGroupChat"
+      | "selectTeam"
+      // Viewing the already-open account page / opening externally.
+      | "reloadActiveMuse"
+      | "navigateActiveMuse"
+      | "copyActiveMuseUrl"
+      | "openExternalUrl"
+      | "openBlockedNavigation"
+      | "revealDownload"
+      // Pure checks/probes: no store write, persist, or network write.
+      // (testWebDav is excluded: it persists its config first.)
+      | "checkForUpdates"
+      | "testProxy"
+      | "testRelayEndpoint"
+      // Relay reads (handle_relay_rpc shares this gate so the mobile
+      // lane cannot mutate around the desktop lock).
+      | "relay.snapshot"
+      | "relay.getChat"
+      | "relay.loadEarlierChat"
+      | "relay.listThreads"
+      | "relay.listSpaces"
+      | "relay.getGroup"
+  )
+}
+
+/// Pure gate logic, testable without Tauri: outside recovery
+/// read-only everything is allowed (unknown methods still fail in
+/// the match below); inside it only the allowlist passes. Keyed on
+/// both signals so an inconsistent health record fails closed,
+/// while `save_error` (can_persist=true) still allows retrying.
+fn dispatch_allowed_for_store_health(health: &StoreHealth, method: &str) -> bool {
+  if health.can_persist && health.status != "recovery_read_only" {
+    return true;
+  }
+  is_read_only_dispatch_method(method)
+}
+
+fn read_only_dispatch_error(method: &str) -> String {
+  format!(
+    "Mode pemulihan hanya-baca aktif: {method} ditolak agar data lama tidak tertimpa."
+  )
+}
 
 struct WarmEntry {
   account_id: String,
@@ -71,6 +149,9 @@ struct InnerState {
   active_zoom: HashMap<String, f64>,
   notice: Option<String>,
   update_state: UpdateState,
+  verified_update: Option<VerifiedUpdate>,
+  store_health: StoreHealth,
+  last_blocked: Option<crate::batch1::BlockedNavigation>,
   warm_pool: HashMap<String, WarmEntry>,
   account_errors: HashMap<String, String>,
   // Plain-text upstream error page retries per account: (attempts, last attempt ms).
@@ -101,8 +182,15 @@ impl AppManager {
       .join("MuseSwitcher");
     let skills_dir = base.join("skills");
     let _ = fs::create_dir_all(&skills_dir);
+    // Batch 1: data dir 0700, store/.bak 0600 including legacy files.
+    let _ = crate::batch1::ensure_private_dir(&base);
     let store_path = base.join("muse-switcher-store.json");
-    let store = load_store(&store_path);
+    let (store, store_health) = load_store_with_health(&store_path);
+    let _ = crate::batch1::harden_store_permissions(
+      &base,
+      &store_path,
+      &store_backup_path(&store_path),
+    );
     let active_account_id = store
       .last_active_account_id
       .clone()
@@ -128,6 +216,9 @@ impl AppManager {
         active_zoom: HashMap::new(),
         notice: None,
         update_state: UpdateState::initial(app_version),
+        verified_update: None,
+        store_health,
+        last_blocked: None,
         warm_pool: HashMap::new(),
         account_errors: HashMap::new(),
         upstream_retries: HashMap::new(),
@@ -200,16 +291,10 @@ impl AppManager {
         .collect(),
       syncing_account_ids: st.syncing_account_ids.iter().cloned().collect(),
       group_chats: {
-        // Attachment paths are local to this device; a backup must not
-        // carry them to another machine. Image previews travel inline.
+        // Attachment paths are local to this device; the renderer
+        // snapshot must not carry them. Image previews travel inline.
         let mut chats = st.store.group_chats.clone();
-        for chat in &mut chats {
-          for msg in &mut chat.messages {
-            for att in &mut msg.attachments {
-              att.path = String::new();
-            }
-          }
-        }
+        blank_group_chat_attachment_paths(&mut chats);
         chats
       },
       active_group_id: st.active_group_id.clone(),
@@ -232,6 +317,14 @@ impl AppManager {
       downloads: st.downloads.clone(),
       relay_state: st.relay_state.clone(),
       auto_approve_log: st.store.auto_approve_log.clone(),
+      store_health: st.store_health.clone(),
+      last_blocked_navigation: st.last_blocked.as_ref().map(|b| LastBlockedNavigation {
+        id: b.id.clone(),
+        host: b.host.clone(),
+        scheme: b.scheme.clone(),
+        can_open_external: b.can_open_external,
+        at_ms: b.at_ms,
+      }),
     }
   }
 
@@ -255,8 +348,21 @@ impl AppManager {
 
   async fn persist_and_emit(&self, app: &AppHandle) -> ManagerSnapshot {
     let snap = {
-      let st = self.inner.lock().await;
-      save_store_atomic(&st.store, &st.store_path);
+      let mut st = self.inner.lock().await;
+      if st.store_health.can_persist {
+        match save_store_atomic_result(&st.store, &st.store_path) {
+          Ok(()) => {
+            if st.store_health.status == "save_error" {
+              st.store_health = StoreHealth::ok();
+            }
+          }
+          Err(_) => {
+            st.store_health = StoreHealth::save_error();
+          }
+        }
+      }
+      // Recovery/read-only: refuse to persist so old data is never
+      // overwritten by in-memory defaults (Batch 1).
       Self::make_snapshot_locked(&st)
     };
     Self::emit_snapshot_value(app, &snap);
@@ -330,7 +436,7 @@ impl AppManager {
       if was_fg != should_show {
         // The watcher may open the Approvals panel only in a view the
         // user is not looking at; keep that flag exact on transitions.
-        let _ = wv.eval(if should_show {
+        let _ = Self::guarded_eval(&wv, if should_show {
           "window.__museAutoApproveBackground = false;"
         } else {
           "window.__museAutoApproveBackground = true;"
@@ -349,9 +455,9 @@ impl AppManager {
         });
         let _ = wv.show();
         entry.is_foreground = true;
-        let _ = wv.eval("window.__museSetBgSuspended && window.__museSetBgSuspended(false);");
+        let _ = Self::guarded_eval(&wv, "window.__museSetBgSuspended && window.__museSetBgSuspended(false);");
         if became_fg && entry.ready {
-          let _ = wv.eval(muse_scripts::FOREGROUND_RESUME_REFLOW_JS);
+          let _ = Self::guarded_eval(&wv, muse_scripts::FOREGROUND_RESUME_REFLOW_JS);
         }
       } else {
         entry.is_foreground = false;
@@ -368,9 +474,9 @@ impl AppManager {
           .map(|a| a.auto_approve_on())
           .unwrap_or(false);
         if is_auto_approve {
-          let _ = wv.eval("window.__museSetBgSuspended && window.__museSetBgSuspended(false);");
+          let _ = Self::guarded_eval(&wv, "window.__museSetBgSuspended && window.__museSetBgSuspended(false);");
         } else if !is_group_working && st.store.settings.pause_background_connections {
-          let _ = wv.eval("window.__museSetBgSuspended && window.__museSetBgSuspended(true);");
+          let _ = Self::guarded_eval(&wv, "window.__museSetBgSuspended && window.__museSetBgSuspended(true);");
         }
       }
     }
@@ -381,7 +487,24 @@ impl AppManager {
     Self::apply_layout_locked(app, &mut st);
   }
 
+  /// Batch 1 anti-race host check before any account-webview eval:
+  /// current URL must classify as the muse.ai zone, and the script
+  /// itself re-checks location.hostname before running.
+  fn guarded_eval(wv: &tauri::Webview, js: &str) {
+    let allowed = wv
+      .url()
+      .map(|u| crate::batch1::eval_allowed(&u))
+      .unwrap_or(false);
+    if allowed {
+      let _ = wv.eval(&crate::batch1::eval_guard_js(js));
+    }
+  }
+
   async fn eval_json(wv: &tauri::Webview, js: &str) -> Option<Value> {
+    if !wv.url().map(|u| crate::batch1::eval_allowed(&u)).unwrap_or(false) {
+      return None;
+    }
+    let js = &crate::batch1::eval_guard_value_js(js);
     let (tx, rx) = tokio::sync::oneshot::channel::<String>();
     let cell = Arc::new(std::sync::Mutex::new(Some(tx)));
     let inner = Arc::clone(&cell);
@@ -644,8 +767,12 @@ impl AppManager {
           }
         }
       }
-      let prof = st.user_data_dir.join("profiles").join(&acc.id);
+      let profiles_root = st.user_data_dir.join("profiles");
+      let _ = fs::create_dir_all(&profiles_root);
+      let _ = crate::batch1::ensure_private_dir(&profiles_root);
+      let prof = crate::batch1::profile_dir_under(&st.user_data_dir, &acc.id)?;
       let _ = fs::create_dir_all(&prof);
+      let _ = crate::batch1::ensure_private_dir(&prof);
       (None::<String>, acc, prof, st.sidebar_collapsed, st.mini_mode)
     };
     let _ = existing_label;
@@ -677,6 +804,56 @@ impl AppManager {
         builder = builder.proxy_url(parsed_px);
       }
     }
+
+    // Batch 1 three-zone exact-host navigation policy. muse.ai and
+    // auth.muse.ai stay in the webview (eval only on muse.ai, guarded
+    // separately); everything else is blocked here, recorded as
+    // lastBlockedNavigation, and may be opened externally by explicit
+    // renderer dispatch. Dangerous schemes can never open externally.
+    let mgr_nav = Arc::clone(self);
+    let app_nav = app.clone();
+    builder = builder.on_navigation(move |url| {
+      if crate::batch1::navigation_allowed_in_webview(&url) {
+        return true;
+      }
+      let blocked = crate::batch1::make_blocked_navigation(&url, now_ms());
+      let mgr_c = Arc::clone(&mgr_nav);
+      let app_c = app_nav.clone();
+      tauri::async_runtime::spawn(async move {
+        {
+          let mut st = mgr_c.inner.lock().await;
+          st.notice = Some(format!(
+            "Navigasi ke {} diblokir demi keamanan.",
+            if blocked.host.is_empty() { "situs lain" } else { blocked.host.as_str() }
+          ));
+          st.last_blocked = Some(blocked);
+        }
+        mgr_c.emit_snapshot(&app_c).await;
+      });
+      false
+    });
+    let mgr_new = Arc::clone(self);
+    let app_new = app.clone();
+    builder = builder.on_new_window(move |url, _features| {
+      if crate::batch1::navigation_allowed_in_webview(&url) {
+        return tauri::webview::NewWindowResponse::Allow;
+      }
+      let blocked = crate::batch1::make_blocked_navigation(&url, now_ms());
+      let mgr_c = Arc::clone(&mgr_new);
+      let app_c = app_new.clone();
+      tauri::async_runtime::spawn(async move {
+        {
+          let mut st = mgr_c.inner.lock().await;
+          st.notice = Some(format!(
+            "Navigasi ke {} diblokir demi keamanan.",
+            if blocked.host.is_empty() { "situs lain" } else { blocked.host.as_str() }
+          ));
+          st.last_blocked = Some(blocked);
+        }
+        mgr_c.emit_snapshot(&app_c).await;
+      });
+      tauri::webview::NewWindowResponse::Deny
+    });
 
     let mgr_dl = Arc::clone(self);
     let app_dl = app.clone();
@@ -938,7 +1115,7 @@ impl AppManager {
       (entry.webview_label.clone(), js)
     };
     if let Some(wv) = app.get_webview(&label) {
-      let _ = wv.eval(&js);
+      let _ = Self::guarded_eval(&wv, &js);
     }
   }
 
@@ -1104,7 +1281,7 @@ impl AppManager {
       self.persist_and_emit(app).await;
     }
     if reload_upstream {
-      let _ = wv.eval("location.reload();");
+      let _ = Self::guarded_eval(&wv, "location.reload();");
     }
   }
 
@@ -1343,7 +1520,7 @@ impl AppManager {
         // may open the Approvals panel; the visible page never does.
         for (label, is_fg) in scan_targets {
           if let Some(wv) = app_probe.get_webview(&label) {
-            let _ = wv.eval(if is_fg {
+            let _ = Self::guarded_eval(&wv, if is_fg {
               "window.__museAutoApproveBackground = false; window.__museScanAutoApprove && window.__museScanAutoApprove();"
             } else {
               "window.__museAutoApproveBackground = true; window.__museScanAutoApprove && window.__museScanAutoApprove();"
@@ -1389,14 +1566,16 @@ impl AppManager {
         return Self::make_snapshot_locked(&st);
       }
       st.update_state.status = "checking".into();
-      st.update_state.message = Some("正在检查 GitHub 最新版本…".into());
+      st.update_state.message_code = Some("update.checking".into());
+      st.update_state.message = Some("Memeriksa versi terbaru…".into());
       st.update_state.current_version.clone()
     };
     self.emit_snapshot(app).await;
-    let res = fetch_latest_github_release(&ver).await;
+    let (res, verified) = fetch_latest_github_release(&ver).await;
     {
       let mut st = self.inner.lock().await;
       st.update_state = res.clone();
+      st.verified_update = verified;
       if !silent {
         if res.has_update {
           st.notice = Some(format!(
@@ -1417,6 +1596,15 @@ impl AppManager {
     method: &str,
     args: Vec<Value>,
   ) -> Result<Value, String> {
+    // Batch 1 revision item 3: backend read-only fence. The DOM lock
+    // is only UX; in recovery/read-only mode every non-allowlisted
+    // method is refused here before it can mutate or persist.
+    {
+      let health = self.inner.lock().await.store_health.clone();
+      if !dispatch_allowed_for_store_health(&health, method) {
+        return Err(read_only_dispatch_error(method));
+      }
+    }
     let arg0 = args.first().cloned().unwrap_or(Value::Null);
     let arg1 = args.get(1).cloned().unwrap_or(Value::Null);
     let arg2 = args.get(2).cloned().unwrap_or(Value::Null);
@@ -1568,7 +1756,7 @@ impl AppManager {
           (id, next)
         };
         if let Some(wv) = self.active_muse_webview(app).await {
-          let _ = wv.eval(&format!("document.documentElement.style.zoom = '{next_zoom:.2}';"));
+          let _ = Self::guarded_eval(&wv, &format!("document.documentElement.style.zoom = '{next_zoom:.2}';"));
         }
         let _ = acc_id;
         Ok(json!({ "zoomPercent": (next_zoom * 100.0).round() as i64 }))
@@ -1873,9 +2061,13 @@ impl AppManager {
           st.account_errors.remove(&id);
           st.account_bot_states.remove(&id);
           st.notice = Some("已删除账号及其隔离数据目录".into());
-          st.user_data_dir.join("profiles").join(&id)
+          crate::batch1::profile_dir_under(&st.user_data_dir, &id)
         };
-        let _ = fs::remove_dir_all(prof_dir);
+        // Batch 1: only remove a canonical profile dir under profiles/
+        // for a strict UUID account id; anything else is refused.
+        if let Ok(prof_dir) = prof_dir {
+          let _ = fs::remove_dir_all(prof_dir);
+        }
         {
           let mut st = self.inner.lock().await;
           Self::apply_layout_locked(app, &mut st);
@@ -1927,9 +2119,11 @@ impl AppManager {
             a.cookie_session_only = false;
           }
           st.notice = Some("已清理该账号会话，请重新登录".into());
-          st.user_data_dir.join("profiles").join(&id)
+          crate::batch1::profile_dir_under(&st.user_data_dir, &id)
         };
-        let _ = fs::remove_dir_all(&prof_dir);
+        if let Ok(prof_dir) = prof_dir {
+          let _ = fs::remove_dir_all(&prof_dir);
+        }
         let is_fg = self.inner.lock().await.active_account_id.as_deref() == Some(id.as_str());
         let _ = self.ensure_account_view(app, &id, is_fg).await;
         Ok(serde_json::to_value(self.persist_and_emit(app).await).unwrap())
@@ -1948,7 +2142,7 @@ impl AppManager {
         for id in ids {
           if let Some(lbl) = self.inner.lock().await.warm_pool.get(&id).map(|e| e.webview_label.clone()) {
             if let Some(wv) = app.get_webview(&lbl) {
-              let _ = wv.eval("window.__museRefreshBackendQuota && window.__museRefreshBackendQuota(true);");
+              let _ = Self::guarded_eval(&wv, "window.__museRefreshBackendQuota && window.__museRefreshBackendQuota(true);");
             }
           }
           tokio::time::sleep(Duration::from_millis(400)).await;
@@ -1991,7 +2185,7 @@ impl AppManager {
 
       "reloadActiveMuse" => {
         if let Some(wv) = self.active_muse_webview(app).await {
-          let _ = wv.eval("location.reload();");
+          let _ = Self::guarded_eval(&wv, "location.reload();");
         }
         Ok(Value::Bool(true))
       }
@@ -2000,9 +2194,9 @@ impl AppManager {
         let action = arg0.as_str().unwrap_or("home");
         if let Some(wv) = self.active_muse_webview(app).await {
           match action {
-            "back" => { let _ = wv.eval("history.back();"); }
-            "forward" => { let _ = wv.eval("history.forward();"); }
-            _ => { let _ = wv.eval("location.href = 'https://muse.ai/';"); }
+            "back" => { let _ = Self::guarded_eval(&wv, "history.back();"); }
+            "forward" => { let _ = Self::guarded_eval(&wv, "history.forward();"); }
+            _ => { let _ = Self::guarded_eval(&wv, "location.href = 'https://muse.ai/';"); }
           }
         }
         Ok(Value::Bool(true))
@@ -2086,7 +2280,7 @@ impl AppManager {
         let lbl = self.ensure_account_view(app, &best_id, true).await?;
         tokio::time::sleep(Duration::from_millis(600)).await;
         if let Some(wv) = app.get_webview(&lbl) {
-          let _ = wv.eval(&muse_scripts::build_inject_composer_js(&handoff, false));
+          let _ = Self::guarded_eval(&wv, &muse_scripts::build_inject_composer_js(&handoff, false));
         }
         Ok(serde_json::to_value(self.persist_and_emit(app).await).unwrap())
       }
@@ -2140,7 +2334,7 @@ impl AppManager {
         }
         let lbl = self.ensure_account_view(app, &id, true).await?;
         if let Some(wv) = app.get_webview(&lbl) {
-          let _ = wv.eval("location.href = 'https://accountscenter.meta.com/';");
+          let _ = Self::guarded_eval(&wv, "location.href = 'https://accountscenter.meta.com/';");
         }
         Ok(serde_json::to_value(self.persist_and_emit(app).await).unwrap())
       }
@@ -2154,7 +2348,7 @@ impl AppManager {
         }
         let lbl = self.ensure_account_view(app, &id, true).await?;
         if let Some(wv) = app.get_webview(&lbl) {
-          let _ = wv.eval("location.href = 'https://muse.ai/spaces';");
+          let _ = Self::guarded_eval(&wv, "location.href = 'https://muse.ai/spaces';");
         }
         Ok(serde_json::to_value(self.persist_and_emit(app).await).unwrap())
       }
@@ -2475,13 +2669,21 @@ impl AppManager {
       }
 
       "deleteGroupChat" => {
-        let gid = arg0.as_str().ok_or("缺少群聊 ID")?;
-        {
+        let gid = arg0.as_str().ok_or("缺少群聊 ID")?.to_string();
+        let (user_data_dir, attachment_paths) = {
           let mut st = self.inner.lock().await;
+          let paths = st.store.group_chats.iter()
+            .find(|g| g.id == gid)
+            .map(|g| g.messages.iter().flat_map(|m| m.attachments.iter().map(|a| a.path.clone())).collect::<Vec<_>>())
+            .unwrap_or_default();
           st.store.group_chats.retain(|g| g.id != gid);
-          if st.active_group_id.as_deref() == Some(gid) {
+          if st.active_group_id.as_deref() == Some(gid.as_str()) {
             st.active_group_id = st.store.group_chats.first().map(|g| g.id.clone());
           }
+          (st.user_data_dir.clone(), paths)
+        };
+        for path in attachment_paths {
+          remove_validated_team_attachment(&user_data_dir, &gid, &path);
         }
         Ok(serde_json::to_value(self.persist_and_emit(app).await).unwrap())
       }
@@ -2545,17 +2747,25 @@ impl AppManager {
       }
 
       "startGroupNewTopic" => {
-        let gid = arg0.as_str().ok_or("缺少群聊 ID")?;
+        let gid = arg0.as_str().ok_or("缺少群聊 ID")?.to_string();
         let keep_ctx = arg1.as_bool().unwrap_or(true);
-        {
+        let (user_data_dir, attachment_paths) = {
           let mut st = self.inner.lock().await;
+          let user_data_dir = st.user_data_dir.clone();
           let g = st.store.group_chats.iter_mut().find(|x| x.id == gid).ok_or("群聊不存在")?;
+          let paths = g.messages.iter()
+            .flat_map(|m| m.attachments.iter().map(|a| a.path.clone()))
+            .collect::<Vec<_>>();
           g.messages.clear();
           g.thread_bindings.clear();
           if !keep_ctx {
             g.shared_context.clear();
           }
           st.group_context_synced.retain(|k, _| !k.starts_with(&format!("{gid}|")));
+          (user_data_dir, paths)
+        };
+        for path in attachment_paths {
+          remove_validated_team_attachment(&user_data_dir, &gid, &path);
         }
         Ok(serde_json::to_value(self.persist_and_emit(app).await).unwrap())
       }
@@ -2697,7 +2907,7 @@ impl AppManager {
 
       "deleteTeam" => {
         let team_id = arg0.as_str().ok_or("Missing team id")?.to_string();
-        let attachment_paths = {
+        let (user_data_dir, attachment_paths) = {
           let mut st = self.inner.lock().await;
           let paths = st.store.group_chats.iter()
             .find(|g| g.id == team_id && g.workflow_mode == "room")
@@ -2707,10 +2917,12 @@ impl AppManager {
           if st.active_group_id.as_deref() == Some(team_id.as_str()) {
             st.active_group_id = st.store.group_chats.iter().find(|g| g.workflow_mode == "room").map(|g| g.id.clone());
           }
-          paths
+          (st.user_data_dir.clone(), paths)
         };
+        // Stored paths are untrusted: only a re-validated file inside
+        // this team's attachment directory is ever removed.
         for path in attachment_paths {
-          let _ = fs::remove_file(path);
+          remove_validated_team_attachment(&user_data_dir, &team_id, &path);
         }
         Ok(serde_json::to_value(self.persist_and_emit(app).await).unwrap())
       }
@@ -2723,15 +2935,19 @@ impl AppManager {
       "deleteTeamMessage" => {
         let team_id = arg0.as_str().ok_or("Missing team id")?.to_string();
         let message_id = arg1.as_str().ok_or("Missing message id")?.to_string();
-        let attachment_paths = {
+        let (user_data_dir, attachment_paths) = {
           let mut st = self.inner.lock().await;
+          let user_data_dir = st.user_data_dir.clone();
           let team = st.store.group_chats.iter_mut().find(|g| g.id == team_id && g.workflow_mode == "room").ok_or("Team not found")?;
           let idx = team.messages.iter().position(|m| m.id == message_id && m.role == "user").ok_or("Only your own messages can be deleted")?;
           let removed = team.messages.remove(idx);
-          removed.attachments.iter().map(|a| a.path.clone()).collect::<Vec<_>>()
+          (
+            user_data_dir,
+            removed.attachments.iter().map(|a| a.path.clone()).collect::<Vec<_>>(),
+          )
         };
         for path in attachment_paths {
-          let _ = fs::remove_file(path);
+          remove_validated_team_attachment(&user_data_dir, &team_id, &path);
         }
         Ok(serde_json::to_value(self.persist_and_emit(app).await).unwrap())
       }
@@ -3338,36 +3554,53 @@ impl AppManager {
       }
 
       "installUpdate" => {
-        let (dl_url, exp_size) = {
+        // Batch 1 fail-closed: only a digest-verified asset may install.
+        let (verified, data_dir, current_version) = {
           let mut st = self.inner.lock().await;
-          let url = st
-            .update_state
-            .download_url
+          let verified = st
+            .verified_update
             .clone()
-            .filter(|u| !u.is_empty())
-            .ok_or("当前 Release 暂未包含适用于此系统的安装包，请点「前往 GitHub」手动下载")?;
-          let sz = st.update_state.asset_size;
+            .filter(|_| st.update_state.asset_available)
+            .ok_or("Paket pembaruan belum terverifikasi. Periksa pembaruan lagi atau unduh manual dari GitHub.")?;
           st.update_state.status = "downloading".into();
+          st.update_state.message_code = Some("update.downloading".into());
           st.update_state.progress = 0.05;
-          st.update_state.message = Some("正在下载更新包…".into());
-          (url, sz)
+          st.update_state.message = Some("Mengunduh paket pembaruan…".into());
+          (
+            verified,
+            st.user_data_dir.clone(),
+            st.update_state.current_version.clone(),
+          )
         };
         self.emit_snapshot(app).await;
         let mgr_prog = Arc::clone(self);
         let app_prog = app.clone();
-        let res = download_and_launch_windows_installer(&dl_url, exp_size, move |prog, msg| {
-          let m = Arc::clone(&mgr_prog);
-          let a = app_prog.clone();
-          tauri::async_runtime::spawn(async move {
-            {
-              let mut st = m.inner.lock().await;
-              st.update_state.status = if prog >= 1.0 { "installing".into() } else { "downloading".into() };
-              st.update_state.progress = prog;
-              st.update_state.message = Some(msg);
-            }
-            m.emit_snapshot(&a).await;
-          });
-        })
+        let res = download_and_install_verified(
+          &data_dir,
+          &verified,
+          &current_version,
+          move |prog, code, msg| {
+            let m = Arc::clone(&mgr_prog);
+            let a = app_prog.clone();
+            tauri::async_runtime::spawn(async move {
+              {
+                let mut st = m.inner.lock().await;
+                st.update_state.status = match code.as_str() {
+                  "update.downloading" => "downloading".into(),
+                  "update.verifying" => "verifying".into(),
+                  "update.pkexecPrompt" => "pkexec_prompt".into(),
+                  "update.installing" => "installing".into(),
+                  "update.relaunching" => "relaunching".into(),
+                  _ => st.update_state.status.clone(),
+                };
+                st.update_state.message_code = Some(code);
+                st.update_state.progress = prog;
+                st.update_state.message = Some(msg);
+              }
+              m.emit_snapshot(&a).await;
+            });
+          },
+        )
         .await;
         match res {
           Ok(_) => {
@@ -3383,12 +3616,43 @@ impl AppManager {
             {
               let mut st = self.inner.lock().await;
               st.update_state.status = "error".into();
+              st.update_state.message_code = Some(
+                if e.contains("digestMismatch") {
+                  "update.digestMismatch".into()
+                } else {
+                  "update.installFailed".into()
+                },
+              );
               st.update_state.message = Some(e.clone());
             }
             self.emit_snapshot(app).await;
             Err(e)
           }
         }
+      }
+
+      "openBlockedNavigation" => {
+        // Batch 1: renderer sends only { id }; full URL never left the
+        // backend. Stale id / dangerous scheme / host mismatch refused.
+        let req_id = arg0
+          .get("id")
+          .and_then(|v| v.as_str())
+          .unwrap_or("")
+          .to_string();
+        let url = {
+          let st = self.inner.lock().await;
+          let blocked = st
+            .last_blocked
+            .as_ref()
+            .ok_or("Tidak ada navigasi terblokir.")?;
+          crate::batch1::validate_open_blocked(blocked, &req_id)?
+        };
+        open::that(&url).map_err(|e| format!("Gagal membuka browser eksternal: {e}"))?;
+        {
+          let mut st = self.inner.lock().await;
+          st.last_blocked = None;
+        }
+        Ok(serde_json::to_value(self.emit_snapshot(app).await).unwrap())
       }
 
       // ---- Backup & WebDAV ----
@@ -3716,7 +3980,7 @@ impl AppManager {
         {
           let mut st = self.inner.lock().await;
           st.store.settings.webdav = cfg.clone();
-          save_store_atomic(&st.store, &st.store_path);
+          if st.store_health.can_persist { let _ = save_store_atomic_result(&st.store, &st.store_path); }
         }
         Ok(serde_json::to_value(test_webdav_connection(&cfg).await?).unwrap())
       }
@@ -3727,7 +3991,7 @@ impl AppManager {
         {
           let mut st = self.inner.lock().await;
           st.store.settings.webdav = cfg.clone();
-          save_store_atomic(&st.store, &st.store_path);
+          if st.store_health.can_persist { let _ = save_store_atomic_result(&st.store, &st.store_path); }
         }
         let payload = self.build_backup_payload().await;
         let res = push_encrypted_webdav(&cfg, &payload, pass).await?;
@@ -3745,7 +4009,7 @@ impl AppManager {
         {
           let mut st = self.inner.lock().await;
           st.store.settings.webdav = cfg.clone();
-          save_store_atomic(&st.store, &st.store_path);
+          if st.store_health.can_persist { let _ = save_store_atomic_result(&st.store, &st.store_path); }
         }
         let payload = pull_encrypted_webdav(&cfg, pass).await?;
         let summary = self.merge_backup_payload(app, payload).await;
@@ -3822,7 +4086,7 @@ impl AppManager {
     };
     if written > 0 {
       // The view started loading before the cookies landed.
-      let _ = wv.eval("location.reload();");
+      let _ = Self::guarded_eval(&wv, "location.reload();");
     }
     written
   }
@@ -3846,7 +4110,7 @@ impl AppManager {
         }
       }
       if !stmts.is_empty() {
-        let _ = wv.eval(&format!("(() => {{{stmts}}})();"));
+        let _ = Self::guarded_eval(&wv, &format!("(() => {{{stmts}}})();"));
       }
     }
   }
@@ -3875,12 +4139,17 @@ impl AppManager {
     for acc in &mut accounts {
       acc.set_auto_approve_mode("off");
     }
+    // Attachment paths are local to this device; a backup/WebDAV
+    // payload must never carry them to another machine (previews
+    // travel inline instead).
+    let mut group_chats = st.store.group_chats.clone();
+    blank_group_chat_attachment_paths(&mut group_chats);
     BackupPayload {
       version: 1,
       exported_at_ms: now_ms(),
       accounts,
       account_cookies: HashMap::new(),
-      group_chats: st.store.group_chats.clone(),
+      group_chats,
       external_agents: st.store.external_agents.clone(),
       skills: st.store.skills.clone(),
       plugins: st.store.plugins.clone(),
@@ -3888,7 +4157,11 @@ impl AppManager {
     }
   }
 
-  async fn merge_backup_payload(&self, app: &AppHandle, payload: BackupPayload) -> SyncImportSummary {
+  async fn merge_backup_payload(&self, app: &AppHandle, mut payload: BackupPayload) -> SyncImportSummary {
+    // Imported attachment paths are foreign local paths: blank them
+    // unconditionally so they can never aim a later read/delete at
+    // a file on this device.
+    blank_group_chat_attachment_paths(&mut payload.group_chats);
     let mut s = SyncImportSummary {
       added_accounts: 0,
       updated_accounts: 0,
@@ -4076,21 +4349,31 @@ impl AppManager {
     if raw.len() > 10 {
       return Err("Attach at most 10 files at once".into());
     }
-    let user_data_dir = self.inner.lock().await.user_data_dir.clone();
-    let dir = user_data_dir.join("team-attachments").join(team_id);
-    fs::create_dir_all(&dir).map_err(|e| format!("Attachment folder could not be created: {e}"))?;
+    // Batch 1 revision item 1: validate the team (strict canonical
+    // UUID + existing workflow "room") BEFORE writing anything, so a
+    // traversal or unknown team id creates no directory or file.
+    {
+      let st = self.inner.lock().await;
+      validate_team_room_for_attachments(&st.store.group_chats, team_id)?;
+    }
+    // Decode and size-check every attachment before touching disk,
+    // so a bad item cannot leave a partial batch behind.
+    let mut decoded: Vec<(String, String, Vec<u8>)> = Vec::new();
     let mut total = 0usize;
-    let mut out = Vec::new();
     for item in raw {
       let name = item.get("name").and_then(Value::as_str).unwrap_or("attachment").trim();
       let safe_name: String = name
         .chars()
         .map(|c| match c {
           '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|' => '_',
+          c if c.is_control() => '_',
           _ => c,
         })
         .take(140)
         .collect();
+      // Trailing dots/spaces are stripped by some filesystems; drop
+      // them here so the stored path is the path actually created.
+      let safe_name = safe_name.trim_end_matches(['.', ' ']).to_string();
       let safe_name = if safe_name.is_empty() { "attachment".into() } else { safe_name };
       let mime_type = item
         .get("mimeType")
@@ -4108,9 +4391,33 @@ impl AppManager {
       if total > 50 * 1024 * 1024 {
         return Err("Attachments are larger than 50 MB in total".into());
       }
+      decoded.push((safe_name, mime_type, bytes));
+    }
+    if decoded.is_empty() {
+      return Ok(Vec::new());
+    }
+    // Re-validate under the lock and prepare the canonical private
+    // directory (0700 both levels, symlink components refused).
+    let (user_data_dir, dir) = {
+      let st = self.inner.lock().await;
+      let dir =
+        prepare_team_attachment_dir(&st.user_data_dir, &st.store.group_chats, team_id)?;
+      (st.user_data_dir.clone(), dir)
+    };
+    let mut out: Vec<TeamAttachment> = Vec::new();
+    for (safe_name, mime_type, bytes) in decoded {
       let id = uuid::Uuid::new_v4().to_string();
       let path = dir.join(format!("{id}-{safe_name}"));
-      fs::write(&path, &bytes).map_err(|e| format!("Attachment could not be saved: {e}"))?;
+      // create_new + 0600: a pre-planted file/symlink is never
+      // followed or truncated.
+      if let Err(e) = write_new_private_file(&path, &bytes) {
+        // Roll back this batch's already-written files through the
+        // same validated removal as deleteTeam.
+        for written in &out {
+          remove_validated_team_attachment(&user_data_dir, team_id, &written.path);
+        }
+        return Err(format!("Attachment could not be saved: {e}"));
+      }
       let preview_data_url = if mime_type.starts_with("image/") && bytes.len() <= 1024 * 1024 {
         Some(format!(
           "data:{mime_type};base64,{}",
@@ -4162,6 +4469,22 @@ impl AppManager {
       .unwrap_or_default();
     if content.is_empty() && raw_attachments.is_empty() {
       return Err("Write a message or attach a file first".into());
+    }
+    // Validate team + room + an eligible member before any
+    // attachment file is written (store_team_attachments re-checks
+    // the team itself before preparing the directory).
+    {
+      let st = self.inner.lock().await;
+      validate_team_room_for_attachments(&st.store.group_chats, &team_id)?;
+      let team = st
+        .store
+        .group_chats
+        .iter()
+        .find(|g| g.id == team_id && g.workflow_mode == "room")
+        .ok_or("Team not found")?;
+      if Self::team_eligible_locked(&st, team).is_empty() {
+        return Err("No team member is available right now".into());
+      }
     }
     let attachments = self.store_team_attachments(&team_id, &raw_attachments).await?;
 
@@ -4946,7 +5269,7 @@ impl AppManager {
     prompt_override: Option<&str>,
     attachments: &[TeamAttachment],
   ) -> Option<String> {
-    let (prompts, fp, sync_key, ext_agent, adapter_overrides) = {
+    let (prompts, fp, sync_key, ext_agent, adapter_overrides, user_data_dir) = {
       let st = self.inner.lock().await;
       let g = st.store.group_chats.iter().find(|g| g.id == group_id)?.clone();
       let eligible = Self::eligible_members_locked(&st, &g);
@@ -4962,7 +5285,14 @@ impl AppManager {
         prompts.combined_web_prompt = prompt.to_string();
       }
       let ext = st.store.external_agents.iter().find(|e| e.id == member.key.id).cloned();
-      (prompts, fp, sync_key, ext, st.store.site_adapter_overrides.clone())
+      (
+        prompts,
+        fp,
+        sync_key,
+        ext,
+        st.store.site_adapter_overrides.clone(),
+        st.user_data_dir.clone(),
+      )
     };
 
     self.update_msg(app, group_id, msg_id, Some("sending"), None, Some(None), false).await;
@@ -4979,7 +5309,13 @@ impl AppManager {
           || attachment.name.ends_with(".json")
           || attachment.name.ends_with(".csv");
         if is_text {
-          if let Ok(text) = fs::read_to_string(&attachment.path) {
+          // Re-validate before reading: a stored path must still be a
+          // regular file inside this team's attachment directory, so
+          // an imported/tampered path cannot exfiltrate a local file
+          // to an external agent. Unvalidated attachments are skipped.
+          let validated =
+            validated_team_attachment_path(&user_data_dir, group_id, &attachment.path);
+          if let Some(text) = validated.and_then(|p| fs::read_to_string(p).ok()) {
             attachment_text.push_str(&format!(
               "\n\n[Attachment: {}]\n{}",
               attachment.name,
@@ -5024,7 +5360,7 @@ impl AppManager {
       }
     };
     let Some(wv) = app.get_webview(&label) else { return None };
-    let _ = wv.eval("window.__museSetBgSuspended && window.__museSetBgSuspended(false);");
+    let _ = Self::guarded_eval(&wv, "window.__museSetBgSuspended && window.__museSetBgSuspended(false);");
     for _ in 0..40 {
       if self.inner.lock().await.warm_pool.get(&member.key.id).map(|e| e.ready).unwrap_or(false) {
         break;
@@ -5040,7 +5376,17 @@ impl AppManager {
       use base64::Engine;
       let mut payload = Vec::new();
       for attachment in attachments {
-        match fs::read(&attachment.path) {
+        // Re-validate before reading (same fence as the external
+        // path): only a regular file inside this team's attachment
+        // directory may be uploaded to the Muse composer.
+        let read_result = validated_team_attachment_path(
+          &user_data_dir,
+          group_id,
+          &attachment.path,
+        )
+        .ok_or_else(|| "attachment path is not valid".to_string())
+        .and_then(|p| fs::read(p).map_err(|e| e.to_string()));
+        match read_result {
           Ok(bytes) => payload.push(json!({
             "name": attachment.name,
             "mimeType": attachment.mime_type,
@@ -5125,8 +5471,8 @@ impl AppManager {
       // Re-wake the page periodically so the flush happens without
       // the user opening the account.
       if poll_round > 0 && poll_round % 20 == 0 {
-        let _ = wv.eval(muse_scripts::WAKE_GROUP_WEBVIEW_JS);
-        let _ = wv.eval("window.__museSetBgSuspended && window.__museSetBgSuspended(false);");
+        let _ = Self::guarded_eval(&wv, muse_scripts::WAKE_GROUP_WEBVIEW_JS);
+        let _ = Self::guarded_eval(&wv, "window.__museSetBgSuspended && window.__museSetBgSuspended(false);");
       }
       let Some(p) = Self::eval_json(&wv, &poll_js).await else { continue };
       let state = p.get("state").and_then(|s| s.as_str()).unwrap_or("streaming");
@@ -5165,8 +5511,8 @@ impl AppManager {
             .await;
           return None;
         }
-        let _ = wv.eval(muse_scripts::WAKE_GROUP_WEBVIEW_JS);
-        let _ = wv.eval(muse_scripts::FOREGROUND_RESUME_REFLOW_JS);
+        let _ = Self::guarded_eval(&wv, muse_scripts::WAKE_GROUP_WEBVIEW_JS);
+        let _ = Self::guarded_eval(&wv, muse_scripts::FOREGROUND_RESUME_REFLOW_JS);
         tokio::time::sleep(Duration::from_millis(1200)).await;
         continue;
       } else if state == "done" {
@@ -5218,6 +5564,14 @@ impl AppManager {
     method: &str,
     params: Value,
   ) -> Result<Value, String> {
+    // Same recovery/read-only fence as dispatch: relay mutations
+    // (send/approve/switch/refresh) must not bypass it.
+    {
+      let health = self.inner.lock().await.store_health.clone();
+      if !dispatch_allowed_for_store_health(&health, method) {
+        return Err(read_only_dispatch_error(method));
+      }
+    }
     match method {
       "relay.snapshot" => {
         let st = self.inner.lock().await;
@@ -5306,7 +5660,7 @@ impl AppManager {
           tokio::time::sleep(Duration::from_millis(250)).await;
         }
         let wv = app.get_webview(&label).ok_or("账号视图不可用")?;
-        let _ = wv.eval(muse_scripts::WAKE_GROUP_WEBVIEW_JS);
+        let _ = Self::guarded_eval(&wv, muse_scripts::WAKE_GROUP_WEBVIEW_JS);
         let mut obj = json!({});
         for attempt in 0..6 {
           obj = Self::eval_json(&wv, muse_scripts::RELAY_READ_CHAT_JS)
@@ -5345,7 +5699,7 @@ impl AppManager {
         let acc_id = params.get("accountId").and_then(|v| v.as_str()).ok_or("缺少 accountId")?;
         let label = self.ensure_account_view(app, acc_id, false).await?;
         let wv = app.get_webview(&label).ok_or("账号视图不可用")?;
-        let _ = wv.eval(muse_scripts::WAKE_GROUP_WEBVIEW_JS);
+        let _ = Self::guarded_eval(&wv, muse_scripts::WAKE_GROUP_WEBVIEW_JS);
         let _ = Self::eval_json(&wv, muse_scripts::RELAY_SCROLL_EARLIER_JS).await;
         tokio::time::sleep(Duration::from_millis(700)).await;
         let obj = Self::eval_json(&wv, muse_scripts::RELAY_READ_CHAT_JS)
@@ -5378,7 +5732,7 @@ impl AppManager {
         }
         let label = self.ensure_account_view(app, acc_id, false).await?;
         let wv = app.get_webview(&label).ok_or("账号视图不可用")?;
-        let _ = wv.eval(muse_scripts::WAKE_GROUP_WEBVIEW_JS);
+        let _ = Self::guarded_eval(&wv, muse_scripts::WAKE_GROUP_WEBVIEW_JS);
         let overrides = self.inner.lock().await.store.site_adapter_overrides.clone();
         let host = wv.url().ok().and_then(|u| u.host_str().map(String::from)).unwrap_or_else(|| "muse.ai".into());
         let adapter = resolve_adapter_for_host(&overrides, &host);
@@ -5768,7 +6122,7 @@ impl AppManager {
         let cur_url = wv.url().ok().map(|u| u.to_string()).unwrap_or_default();
         match section.as_str() {
           "reload" => {
-            let _ = wv.eval("location.reload();");
+            let _ = Self::guarded_eval(&wv, "location.reload();");
             tokio::time::sleep(Duration::from_millis(900)).await;
           }
           "chat" => {
@@ -6099,7 +6453,10 @@ fn upstream_retry_due(attempts: u32, last_attempt_ms: i64, now_ms: i64) -> bool 
 
 #[cfg(test)]
 mod tests {
-  use super::{legacy_import_notice, upstream_retry_due};
+  use super::{
+    dispatch_allowed_for_store_health, legacy_import_notice, upstream_retry_due,
+  };
+  use crate::models::StoreHealth;
 
   #[test]
   fn legacy_notice_covers_three_languages() {
@@ -6120,4 +6477,150 @@ mod tests {
     assert!(upstream_retry_due(2, 9_000, 29_000));
     assert!(!upstream_retry_due(3, 29_000, 999_000));
   }
+  // ---- Batch 1 revision item 3: recovery read-only dispatch gate ----
+
+  #[test]
+  fn read_only_gate_rejects_mutations_and_allows_reads() {
+    let health = StoreHealth::recovery_read_only();
+    for method in [
+      "getSnapshot",
+      "scanScheduledTasks",
+      "readActiveMuseLatestReply",
+      "readAccountLatestReply",
+      "setSection",
+      "setModalOpen",
+      "setSidebarCollapsed",
+      "startWindowDrag",
+      "toggleWindowZoom",
+      "setMiniMode",
+      "setSplitView",
+      "setActiveMuseZoom",
+      "selectGroupChat",
+      "selectTeam",
+      "reloadActiveMuse",
+      "navigateActiveMuse",
+      "copyActiveMuseUrl",
+      "openExternalUrl",
+      "openBlockedNavigation",
+      "revealDownload",
+      "checkForUpdates",
+      "testProxy",
+      "testRelayEndpoint",
+      "relay.snapshot",
+      "relay.getChat",
+      "relay.listThreads",
+      "relay.listSpaces",
+      "relay.getGroup",
+    ] {
+      assert!(
+        dispatch_allowed_for_store_health(&health, method),
+        "read method {method} must pass in recovery read-only"
+      );
+    }
+    for method in [
+      // Store mutations / persistence.
+      "createAccount",
+      "selectAccount",
+      "updateAccount",
+      "deleteAccount",
+      "setUiLanguage",
+      "updateSettings",
+      "createTeam",
+      "updateTeam",
+      "deleteTeam",
+      "sendTeamMessage",
+      "deleteTeamMessage",
+      "toggleTeamReaction",
+      "retryTeamMessage",
+      "createGroupChat",
+      "deleteGroupChat",
+      "sendGroupMessage",
+      "upsertSkill",
+      "scanLocalSkillsFolder",
+      "togglePlugin",
+      "installCustomPlugin",
+      "updateRelayConfig",
+      "resetRelaySecrets",
+      // Sends / injects / network writes.
+      "injectTextToActiveMuse",
+      "injectTextToAccount",
+      "runPluginWebhook",
+      "pushWebDav",
+      "pullWebDav",
+      // Look-alikes that secretly write or destroy state.
+      "refreshAccountQuota",
+      "freeBackgroundMemory",
+      "copyAccountCookies",
+      "cancelDownload",
+      "clearFinishedDownloads",
+      "testWebDav",
+      // File writes / secret reads / installs / imports.
+      "exportEncryptedBackup",
+      "importEncryptedBackup",
+      "exportAllCookies",
+      "importPlainBackup",
+      "exportActiveConversation",
+      "exportSkillMarkdown",
+      "installUpdate",
+      // Relay mutations must not bypass the gate.
+      "relay.sendChat",
+      "relay.newChat",
+      "relay.approvePending",
+      "relay.switchBest",
+      "relay.sendGroup",
+      "relay.refreshQuota",
+      "relay.navigateSection",
+      // Unknown methods fail closed.
+      "noSuchMethod",
+      "",
+    ] {
+      assert!(
+        !dispatch_allowed_for_store_health(&health, method),
+        "mutating method {method} must be rejected in recovery read-only"
+      );
+    }
+  }
+
+  #[test]
+  fn read_only_gate_allows_everything_when_store_is_healthy() {
+    for health in [
+      StoreHealth::ok(),
+      StoreHealth::recovered_from_backup(),
+      // save_error keeps can_persist=true so a retry can persist.
+      StoreHealth::save_error(),
+    ] {
+      for method in [
+        "getSnapshot",
+        "createTeam",
+        "sendTeamMessage",
+        "deleteTeam",
+        "importEncryptedBackup",
+        "installUpdate",
+        "relay.sendChat",
+        // Unknown methods pass the gate and fail as unknown later.
+        "noSuchMethod",
+      ] {
+        assert!(
+          dispatch_allowed_for_store_health(&health, method),
+          "{method} must pass when status={}",
+          health.status
+        );
+      }
+    }
+  }
+
+  #[test]
+  fn read_only_gate_fails_closed_on_inconsistent_health() {
+    // can_persist=false alone gates, even with a non-recovery status.
+    let mut health = StoreHealth::ok();
+    health.can_persist = false;
+    assert!(!dispatch_allowed_for_store_health(&health, "createTeam"));
+    assert!(dispatch_allowed_for_store_health(&health, "getSnapshot"));
+    // recovery_read_only status alone gates, even if can_persist lies.
+    let mut health = StoreHealth::recovery_read_only();
+    health.can_persist = true;
+    assert!(!dispatch_allowed_for_store_health(&health, "createTeam"));
+    assert!(dispatch_allowed_for_store_health(&health, "getSnapshot"));
+  }
+
 }

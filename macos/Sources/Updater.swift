@@ -1,4 +1,5 @@
 import AppKit
+import CryptoKit
 import Foundation
 
 private let GITHUB_LATEST_RELEASE_URL = "https://api.github.com/repos/wisnurafi/muse-switcher/releases/latest"
@@ -21,6 +22,144 @@ func compareSemver(_ a: String, _ b: String) -> Int {
     if va != vb { return va < vb ? -1 : 1 }
   }
   return 0
+}
+
+// MARK: - Validasi aset rilis (fail-closed, setara validator Rust Batch 1)
+//
+// Satu-satunya aset macOS yang boleh diunduh/dipasang otomatis adalah
+// `Muse-Switcher-<versi>-macOS-universal.zip` dari repo
+// `wisnurafi/muse-switcher`, tag persis `v<versi>`, URL unduhan persis
+// path rilis repo itu, ukuran positif, dan digest `sha256:<64 hex>`
+// dari GitHub API. Tidak ada fallback ZIP/DMG nama lain: aset yang
+// tidak lolos validasi tidak pernah diekspos sebagai downloadUrl, dan
+// byte hasil unduhan diverifikasi ukuran + SHA-256-nya sebelum
+// diekstrak. Digest hanya sekuat API + TLS; tanda tangan minisign
+// menyusul batch berikutnya (keputusan Wisnu).
+
+private struct ValidatedMacAsset {
+  let name: String
+  let size: Int64
+  let sha256Hex: String
+  let downloadUrl: String
+  let latestVersion: String
+}
+
+// Aset tervalidasi terakhir dari fetchLatestGithubRelease. Digest
+// tinggal di sini, tidak masuk UpdateState/renderer.
+// downloadAndPrepareAutoUpdate menolak URL yang tidak persis cocok
+// dengan entri ini (fail-closed bila state basi/tidak dikenal).
+private let validatedMacAssetLock = NSLock()
+private var validatedMacAsset: ValidatedMacAsset?
+
+private func storeValidatedMacAsset(_ asset: ValidatedMacAsset?) {
+  validatedMacAssetLock.lock()
+  validatedMacAsset = asset
+  validatedMacAssetLock.unlock()
+}
+
+private func currentValidatedMacAsset() -> ValidatedMacAsset? {
+  validatedMacAssetLock.lock()
+  defer { validatedMacAssetLock.unlock() }
+  return validatedMacAsset
+}
+
+/// Parse semver numerik ketat `x.y.z`: tiga komponen digit tanpa
+/// leading zero, tanpa prefix `v`, prerelease, atau metadata.
+private func parseSemverStrict(_ s: String) -> [Int]? {
+  let parts = s.split(separator: ".", omittingEmptySubsequences: false)
+  guard parts.count == 3 else { return nil }
+  var nums: [Int] = []
+  for part in parts {
+    guard !part.isEmpty,
+          part.allSatisfy({ $0.isASCII && $0.isNumber }),
+          part.count == 1 || !part.hasPrefix("0"),
+          let n = Int(part) else { return nil }
+    nums.append(n)
+  }
+  return nums
+}
+
+/// -1/0/1 bila kedua versi semver ketat; nil bila salah satu malformed.
+private func compareSemverStrict(_ a: String, _ b: String) -> Int? {
+  guard let pa = parseSemverStrict(a), let pb = parseSemverStrict(b) else {
+    return nil
+  }
+  for i in 0..<3 where pa[i] != pb[i] {
+    return pa[i] < pb[i] ? -1 : 1
+  }
+  return 0
+}
+
+/// Validasi satu aset dari payload GitHub API. Mengembalikan aset
+/// tervalidasi hanya bila nama persis pola universal.zip untuk
+/// `latestVersion`, ukuran positif, digest `sha256:<64 hex>`, dan URL
+/// unduhan persis `https://github.com/wisnurafi/muse-switcher/
+/// releases/download/v<versi>/<nama>` tanpa userinfo/port asing/
+/// query/fragment. Selain itu nil (fail-closed, tanpa fallback).
+private func validateMacReleaseAsset(
+  _ asset: [String: Any],
+  latestVersion: String
+) -> ValidatedMacAsset? {
+  let expectedName = "Muse-Switcher-\(latestVersion)-macOS-universal.zip"
+  guard (asset["name"] as? String) == expectedName else { return nil }
+
+  let size: Int64?
+  if let sz = asset["size"] as? Int64 { size = sz }
+  else if let sz = asset["size"] as? Int { size = Int64(sz) }
+  else if let sz = asset["size"] as? NSNumber { size = sz.int64Value }
+  else { size = nil }
+  guard let size, size > 0 else { return nil }
+
+  guard let digest = asset["digest"] as? String,
+        digest.hasPrefix("sha256:") else { return nil }
+  let hex = String(digest.dropFirst("sha256:".count)).lowercased()
+  guard hex.count == 64,
+        hex.allSatisfy({ $0.isASCII && $0.isHexDigit }) else { return nil }
+
+  let expectedUrl = "https://github.com/wisnurafi/muse-switcher/releases/download/v\(latestVersion)/\(expectedName)"
+  guard let downloadUrl = asset["browser_download_url"] as? String,
+        downloadUrl == expectedUrl,
+        let url = URL(string: downloadUrl),
+        url.scheme == "https",
+        url.host == "github.com",
+        url.user == nil,
+        url.password == nil,
+        url.port == nil || url.port == 443,
+        url.query == nil,
+        url.fragment == nil,
+        url.path == "/wisnurafi/muse-switcher/releases/download/v\(latestVersion)/\(expectedName)"
+  else { return nil }
+
+  return ValidatedMacAsset(
+    name: expectedName,
+    size: size,
+    sha256Hex: hex,
+    downloadUrl: downloadUrl,
+    latestVersion: latestVersion
+  )
+}
+
+/// SHA-256 file sebagai 64 hex lowercase, dibaca streaming.
+private func sha256HexOfFile(at fileUrl: URL) throws -> String {
+  let fh = try FileHandle(forReadingFrom: fileUrl)
+  defer { try? fh.close() }
+  var hasher = SHA256()
+  while true {
+    let chunk = try fh.read(upToCount: 64 * 1024) ?? Data()
+    if chunk.isEmpty { break }
+    hasher.update(data: chunk)
+  }
+  return hasher.finalize().map { String(format: "%02x", $0) }.joined()
+}
+
+/// Bandingkan dua SHA-256 hex tanpa early exit pada isi.
+private func sha256HexEqual(_ a: String, _ b: String) -> Bool {
+  let aa = Array(a.lowercased().utf8)
+  let bb = Array(b.lowercased().utf8)
+  guard aa.count == 64, bb.count == 64 else { return false }
+  var diff: UInt8 = 0
+  for i in 0..<64 { diff |= aa[i] ^ bb[i] }
+  return diff == 0
 }
 
 private func makeUpdaterSession(timeout: TimeInterval) -> URLSession {
@@ -58,6 +197,7 @@ private func curlFetchData(url: String, headers: [String: String], timeoutSec: I
 }
 
 func fetchLatestGithubRelease(currentVersion: String) async -> UpdateState {
+  storeValidatedMacAsset(nil)
   var state = UpdateState.initial(currentVersion: currentVersion)
   state.checkedAtMs = nowMs()
 
@@ -125,49 +265,56 @@ func fetchLatestGithubRelease(currentVersion: String) async -> UpdateState {
       return state
     }
 
-    let latest = cleanVersionString(tagName)
+    // Tag wajib persis v<semver ketat>; selain itu fail-closed.
+    guard tagName.hasPrefix("v"),
+          parseSemverStrict(String(tagName.dropFirst())) != nil else {
+      state.status = "error"
+      state.message = "Unrecognized release version format"
+      return state
+    }
+    let latest = String(tagName.dropFirst())
     let releaseTitle = (obj["name"] as? String) ?? tagName
     let releaseNotes = (obj["body"] as? String) ?? ""
-    let releaseUrl = (obj["html_url"] as? String) ?? "https://github.com/wisnurafi/muse-switcher/releases"
+    // html_url hanya diterima bila persis halaman tag repo ini.
+    let expectedReleaseUrl = "https://github.com/wisnurafi/muse-switcher/releases/tag/v\(latest)"
+    let releaseUrl = (obj["html_url"] as? String) == expectedReleaseUrl
+      ? expectedReleaseUrl
+      : "https://github.com/wisnurafi/muse-switcher/releases"
     let publishedAt = obj["published_at"] as? String
 
-    var downloadUrl: String? = nil
-    var assetName: String? = nil
-    var assetSize: Int64? = nil
+    // Anti-downgrade semver ketat: versi sama/lebih lama/malformed
+    // bukan pembaruan dan tidak menawarkan aset apa pun.
+    let hasUpdate = compareSemverStrict(latest, currentVersion) == 1
 
-    if let assets = obj["assets"] as? [[String: Any]] {
-      // Prefer macOS arm64 .zip for seamless in-place ditto auto-update
-      let zipAsset = assets.first(where: {
-        let n = (($0["name"] as? String) ?? "").lowercased()
-        return n.hasSuffix(".zip") && (n.contains("arm64") || n.contains("macos"))
-      }) ?? assets.first(where: {
-        (($0["name"] as? String) ?? "").lowercased().hasSuffix(".zip")
-      })
-
-      let chosen = zipAsset ?? assets.first(where: {
-        (($0["name"] as? String) ?? "").lowercased().hasSuffix(".dmg")
-      })
-
-      if let c = chosen {
-        downloadUrl = c["browser_download_url"] as? String
-        assetName = c["name"] as? String
-        if let sz = c["size"] as? Int64 { assetSize = sz }
-        else if let sz = c["size"] as? Int { assetSize = Int64(sz) }
+    var validated: ValidatedMacAsset? = nil
+    if hasUpdate, let assets = obj["assets"] as? [[String: Any]] {
+      // Picker persis satu nama; tidak ada fallback ZIP/DMG lain.
+      for asset in assets {
+        if let v = validateMacReleaseAsset(asset, latestVersion: latest) {
+          validated = v
+          break
+        }
       }
     }
+    storeValidatedMacAsset(validated)
 
-    let hasUpdate = compareSemver(currentVersion, latest) < 0
     state.latestVersion = latest
     state.hasUpdate = hasUpdate
     state.releaseTitle = releaseTitle
     state.releaseNotes = releaseNotes
     state.releaseUrl = releaseUrl
-    state.downloadUrl = downloadUrl
-    state.assetName = assetName
-    state.assetSize = assetSize
+    // Hanya aset tervalidasi yang diekspos; selain itu nil
+    // (fail-closed: renderer menampilkan aset tidak tersedia).
+    state.downloadUrl = validated?.downloadUrl
+    state.assetName = validated?.name
+    state.assetSize = validated?.size
     state.publishedAt = publishedAt
     state.status = hasUpdate ? "available" : "up_to_date"
-    state.message = hasUpdate ? "New version available: v\(latest)" : "You are on the latest version (v\(currentVersion))"
+    if hasUpdate && validated == nil {
+      state.message = "New version available: v\(latest), but the macOS package could not be verified. Click \"Go to GitHub\" to install it manually"
+    } else {
+      state.message = hasUpdate ? "New version available: v\(latest)" : "You are on the latest version (v\(currentVersion))"
+    }
     return state
   } catch {
     state.status = "error"
@@ -289,8 +436,17 @@ func downloadAndPrepareAutoUpdate(
   guard let url = URL(string: downloadUrl) else {
     throw AppError("Invalid download URL")
   }
-  guard downloadUrl.lowercased().hasSuffix(".zip") else {
-    throw AppError("This release only provides a non-ZIP package. Click \"Go to GitHub\" to install it manually")
+  // Re-validasi fail-closed: hanya aset yang lolos
+  // validateMacReleaseAsset pada fetch terakhir yang boleh diunduh.
+  // URL/ukuran yang tidak persis cocok, atau versi tujuan yang tidak
+  // lebih baru dari versi berjalan (anti-downgrade), selalu batal —
+  // tidak ada fallback ZIP apa pun.
+  guard let validated = currentValidatedMacAsset(),
+        validated.downloadUrl == downloadUrl,
+        expectedSize == validated.size,
+        compareSemverStrict(validated.latestVersion, currentVersion) == 1
+  else {
+    throw AppError("Update package could not be verified. Check for updates again, or click \"Go to GitHub\" to install it manually")
   }
 
   let workDir = FileManager.default.temporaryDirectory
@@ -317,11 +473,11 @@ func downloadAndPrepareAutoUpdate(
         currentVersion: currentVersion,
         onProgress: onProgress
       )
-      if sz >= 100_000 {
+      if sz == validated.size {
         downloadedBytes = sz
         break
       }
-      lastDownloadErr = AppError("Downloaded file is incomplete (only \(sz) bytes)")
+      lastDownloadErr = AppError("Downloaded file size mismatch (\(sz) of \(validated.size) bytes)")
     } catch {
       lastDownloadErr = error
       try? await Task.sleep(nanoseconds: 700_000_000)
@@ -329,7 +485,7 @@ func downloadAndPrepareAutoUpdate(
   }
 
   // Fallback to macOS /usr/bin/curl (--http1.1 + auto-retry) when URLSession hits proxy/TLS issues
-  if downloadedBytes < 100_000 {
+  if downloadedBytes != validated.size {
     onProgress("downloading", 0.12, "TLS direct connection unstable, switching to HTTP/1.1 compatibility channel…")
     do {
       let sz = try await downloadViaCurlFallback(
@@ -339,10 +495,10 @@ func downloadAndPrepareAutoUpdate(
         currentVersion: currentVersion,
         onProgress: onProgress
       )
-      if sz >= 100_000 {
+      if sz == validated.size {
         downloadedBytes = sz
       } else {
-        throw AppError("Compatibility channel download incomplete (only \(sz) bytes)")
+        throw AppError("Compatibility channel download size mismatch (\(sz) of \(validated.size) bytes)")
       }
     } catch {
       try? FileManager.default.removeItem(at: workDir)
@@ -350,6 +506,21 @@ func downloadAndPrepareAutoUpdate(
       let msg = firstMsg.isEmpty ? error.localizedDescription : "\(firstMsg) (compatibility channel: \(error.localizedDescription))"
       throw AppError(msg)
     }
+  }
+
+  // Verifikasi digest byte hasil unduhan sebelum ekstrak/ganti app.
+  onProgress("installing", 0.84, "Verifying update package…")
+  let actualSha256: String
+  do {
+    actualSha256 = try sha256HexOfFile(at: zipFile)
+  } catch {
+    try? FileManager.default.removeItem(at: workDir)
+    throw AppError("Update package verification failed: could not read the downloaded file")
+  }
+  guard downloadedBytes == validated.size,
+        sha256HexEqual(actualSha256, validated.sha256Hex) else {
+    try? FileManager.default.removeItem(at: workDir)
+    throw AppError("Update package verification failed: digest mismatch. The update was cancelled")
   }
 
   onProgress("installing", 0.86, "Extracting update package…")

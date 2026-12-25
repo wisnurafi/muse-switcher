@@ -714,6 +714,27 @@ html, body, #app {
   color: var(--danger);
 }
 
+/* Batch 1 store health + blocked navigation banners */
+.notice-bar.warning {
+  background: rgba(217, 164, 32, 0.14);
+  border-color: rgba(217, 164, 32, 0.42);
+  color: #8a6408;
+}
+
+[data-theme="dark"] .notice-bar.warning {
+  background: rgba(217, 164, 32, 0.18);
+  border-color: rgba(217, 164, 32, 0.45);
+  color: #f2c94c;
+}
+
+.notice-bar.blocked-navigation {
+  align-items: center;
+}
+
+.notice-bar.blocked-navigation .btn {
+  flex-shrink: 0;
+}
+
 /* ==================== Main Stage ==================== */
 .stage {
   flex: 1;

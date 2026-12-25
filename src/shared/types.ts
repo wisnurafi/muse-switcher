@@ -399,6 +399,38 @@ export interface UpdateState {
   checkedAtMs: number | null;
   progress: number;
   message: string | null;
+  // Batch 1 contract (locked by Roxxane): asset availability for this
+  // distro/arch. assetReason codes: asset_missing,
+  // asset_arch_mismatch, digest_missing. Optional so older backends
+  // keep working; renderer infers from hasUpdate && !downloadUrl.
+  assetAvailable?: boolean;
+  assetFormat?: string | null;
+  assetArch?: string | null;
+  assetReason?: string | null;
+  // Stable message code + safe params; renderer translates.
+  // Legacy `message` is transitional fallback only.
+  messageCode?: string | null;
+  messageParams?: Record<string, string | number> | null;
+}
+
+export type StoreHealthStatus =
+  | "ok"
+  | "recovered_from_backup"
+  | "recovery_read_only"
+  | "save_error";
+
+export interface StoreHealth {
+  status: StoreHealthStatus;
+  message: string | null;
+  canPersist: boolean;
+}
+
+export interface BlockedNavigation {
+  id: string;
+  host: string;
+  scheme: string;
+  canOpenExternal: boolean;
+  atMs: number;
 }
 
 export interface ProxyTestResult {
@@ -485,6 +517,8 @@ export interface ManagerSnapshot {
   globalShortcutActive: boolean;
   globalShortcutError: string | null;
   notice: string | null;
+  storeHealth?: StoreHealth;
+  lastBlockedNavigation?: BlockedNavigation | null;
   userDataDir: string;
   skillsDir: string;
   updateState?: UpdateState;

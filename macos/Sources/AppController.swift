@@ -2887,6 +2887,10 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, WK
       if let s = args.first as? String, let u = URL(string: s) { NSWorkspace.shared.open(u) }
       return true
 
+    case "openBlockedNavigation":
+      // macOS does not emit lastBlockedNavigation yet, so there is nothing to open.
+      return true
+
     case "revealDownload":
       let p = ((args.first as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
       if !p.isEmpty && FileManager.default.fileExists(atPath: p) {
